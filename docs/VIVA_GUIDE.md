@@ -93,7 +93,7 @@ At-least-once delivery (priority ring + fsync'd WAL replay) plus idempotent upse
 **Isn't an fsync per frame slow? (v2.1)**
 It was: 0.95 ms per frame. **Group commit** stages records and syncs once per 64 records or 10 ms, whichever comes
 first: 5,000 spilled frames now take 8 fsyncs. The 10 ms bound keeps the worst-case loss window explicit.
-Proof: section `walGroupCommit` of `GatewayMain --self-test` (354 checks).
+Proof: section `walGroupCommit` of `GatewayMain --self-test` (356 checks).
 
 **What changes in production mode? (v2.1)**
 The gateway refuses to start (exit 78) with demo keys, a short API token or no TLS keystore; it serves HTTPS from a
@@ -145,7 +145,7 @@ real bug: the overview's "updated hh:mm:ss" line re-announced every second; it i
 | Frame | 48 B authenticated -> 84 B on the wire (96 Hamming codewords, 96 x 7 interleaved) |
 | Survival at 1.5 % BER | 64.9 % with FEC (measured about 65 %), 0.30 % without |
 | Golden vectors | 15 frames + NIST AES-256 / GCM TC16, identical in C++, Java, Python, JavaScript |
-| Gateway self-test | 354 checks |
+| Gateway self-test | 356 checks |
 | Database self-test | 20 assertions (ACID, LOTO, DoD, audit, partitions, retention, privileges) |
 | ACL flows | 28, modelled and sent as real packets |
 | Browser | 4 pages x 2 widths x 2 themes, 0 axe violations; keyboard and live-region checks on every page |
