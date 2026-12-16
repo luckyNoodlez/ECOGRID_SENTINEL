@@ -836,6 +836,11 @@ final class SelfTest {
             check(r.statusCode() == 409 && r.body().contains("EG001"), "POST /api/reserve F2 -> 409 EG001 (LOTO)");
             r = post(c, base + "/api/reserve", "{}", "https://evil.example");
             check(r.statusCode() == 403, "foreign Origin -> 403");
+            r = post(c, base + "/api/reserve", "{}", base);
+            check(r.statusCode() != 403 && base.equals(r.headers().firstValue("Access-Control-Allow-Origin").orElse("")),
+                    "same-origin POST from the page this gateway serves is allowed on any port (" + r.statusCode() + ")");
+            r = post(c, base + "/api/reserve", "{}", "http://127.0.0.1:1");
+            check(r.statusCode() == 403, "same host, other port -> 403");
             HttpResponse<String> trav = c.send(HttpRequest.newBuilder(URI.create(base + "/%2e%2e/%2e%2e/README.md")).build(),
                     HttpResponse.BodyHandlers.ofString());
             check(trav.statusCode() == 404, "path traversal blocked (" + trav.statusCode() + ")");

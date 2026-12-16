@@ -167,7 +167,11 @@ public final class NocHttpBridge implements AutoCloseable {
     private boolean cors(HttpExchange ex) {
         String origin = ex.getRequestHeaders().getFirst("Origin");
         if (origin == null) return true;                     // same-origin or non-browser client
-        if (!origins.contains(origin)) return false;
+        // Browsers send Origin on every same-origin POST too: the page this gateway serves is always allowed,
+        // whatever --http-port is (v2.1 fix; the allow-list used to name only :8443).
+        String host = ex.getRequestHeaders().getFirst("Host");
+        boolean sameOrigin = host != null && origin.equalsIgnoreCase((tls() ? "https://" : "http://") + host);
+        if (!sameOrigin && !origins.contains(origin)) return false;
         Headers h = ex.getResponseHeaders();
         h.set("Access-Control-Allow-Origin", origin);
         h.set("Vary", "Origin");

@@ -229,12 +229,11 @@ public final class CircuitBreakerAndWal implements AutoCloseable {
                 lastFailure = e.getMessage();
                 throw e;
             }
-            if (fromStage > 0) {
-                groupCommits++;
-                groupedRecords += fromStage;
-                maxGroup = Math.max(maxGroup, fromStage);
-                maxCommitLatencyNanos = Math.max(maxCommitLatencyNanos, System.nanoTime() - since);
-            }
+            // every fsync'd write is one group commit: staged frames plus a direct spill batch share one sync
+            groupCommits++;
+            groupedRecords += group.size();
+            maxGroup = Math.max(maxGroup, group.size());
+            if (fromStage > 0) maxCommitLatencyNanos = Math.max(maxCommitLatencyNanos, System.nanoTime() - since);
             return group.size();
         }
 
