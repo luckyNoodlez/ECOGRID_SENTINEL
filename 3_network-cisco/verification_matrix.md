@@ -47,6 +47,21 @@ Conduits: **C1** OT to DMZ UDP 5001 (policed 2 Mbit/s), **C2** DMZ to OT UDP 500
 
 **28/28 flows behave as specified.**
 
+## Live packet probes (CI, v2.1)
+
+`tools/acl_netns_probe.py` compiles this same running-config into a stateful nftables firewall (one
+interface set per zone, one chain per zone-pair, one chain per ACL with IOS first-match semantics,
+`ct state established` as the inspect return path, vty access-classes on the input hook), builds a
+router network namespace plus one namespace per test address, and sends a real UDP datagram, TCP
+SYN or ICMP echo for each of the 28 flows above (T10 is a genuine reply on an inspected UDP session).
+A flow passes only when the live packet result, the expected column and this model all agree. The
+GitHub Actions job `acl-netns-probe` runs it on every push:
+
+```bash
+sudo python3 tools/acl_netns_probe.py --json acl_probe.json --markdown acl_probe.md
+python3 tools/acl_netns_probe.py --emit       # print the compiled nftables ruleset
+```
+
 ## Live checks on the router (Packet Tracer / CML / physical ISR)
 
 ```text
