@@ -18,7 +18,11 @@ running-config:
   4. for each of the 28 flows open a real listener in the destination namespace (UDP, TCP, ICMP echo,
      SSH port on the router itself; T10 is a genuine reply on an inspected UDP session) and record
      whether the packet arrived;
-  5. compare with the expected column AND with the model's verdict; exit 1 on any difference.
+  5. compare with the expected column AND with the model's verdict; exit 1 on any difference;
+  6. negative tests (the probe must be able to fail): load deliberately broken rulesets into the same
+     router and require that the probe catches each one - N1 inserts an overly broad OT -> IT permit
+     (T05 must turn into a live ALLOW), N2 deletes the stateful return path (T10's reply must be dropped).
+     A sabotage the probe does not notice is a failure; the clean ruleset is reloaded and re-probed after.
 
 Needs Linux, root, iproute2, nftables and python3 (GitHub-hosted ubuntu runners have all of them):
 
@@ -188,6 +192,26 @@ class Lab:
         return ROUTER if ipaddress.ip_address(addr) in self.cfg.self_addrs else self.hosts[addr]
 
 
+# ------------------------------------------------------------------------------------------ negative tests
+FORWARD_INVALID = "    ct state invalid drop\n"
+INSPECT_RETURN = "    ct state established,related accept   # inspect: stateful return path\n"
+SABOTAGES = [
+    # id, what was broken, flow that must expose it, ruleset transform
+    ("N1", "overly broad permit RTU B1 -> PostgreSQL inserted ahead of the zone-pair rules", "T05",
+     lambda rs: rs.replace(FORWARD_INVALID, FORWARD_INVALID
+                           + "    ip saddr 10.0.1.21 ip daddr 10.0.3.20 accept   # SABOTAGE: any port to the database\n", 1)),
+    ("N2", "stateful return path (inspect) deleted from the forward chain", "T10",
+     lambda rs: rs.replace(INSPECT_RETURN, "", 1)),
+]
+
+
+def load_ruleset(ruleset: str) -> None:
+    sh("nft", "flush", "ruleset", ns=ROUTER)
+    p = subprocess.run(["ip", "netns", "exec", ROUTER, "nft", "-f", "-"], input=ruleset, text=True, capture_output=True)
+    if p.returncode != 0:
+        raise SystemExit("nft rejected the ruleset:\n" + p.stderr + "\n" + ruleset)
+
+
 # ------------------------------------------------------------------------------------------ probes
 HELPER = r"""
 import socket, sys, time
@@ -280,7 +304,7 @@ def main() -> int:
             if ipaddress.ip_address(a) not in cfg.self_addrs:
                 addrs.append(a)
     lab = Lab(cfg)
-    rows, fails = [], 0
+    rows, negatives, fails = [], [], 0
     try:
         ruleset = lab.build(addrs)
         time.sleep(0.5)
@@ -295,17 +319,42 @@ def main() -> int:
                          "live": "ALLOW" if live else "DENY", "detail": detail, "ok": ok})
             print(f"{'PASS' if ok else 'FAIL'}  {tid} {purpose:<46} expected {rows[-1]['expected']:<5} "
                   f"model {rows[-1]['model']:<5} live {rows[-1]['live']:<5} {detail}")
+        by_id = {t[0]: t for t in model.TESTS}
+        for nid, what, tid, transform in SABOTAGES:
+            broken = transform(ruleset)
+            if broken == ruleset:
+                raise SystemExit(f"{nid}: sabotage did not change the ruleset (compiler output changed?)")
+            load_ruleset(broken)
+            live, detail = probe(lab, by_id[tid])
+            caught = live != by_id[tid][7]
+            load_ruleset(ruleset)
+            live_after, _ = probe(lab, by_id[tid])
+            restored = live_after == by_id[tid][7]
+            ok = caught and restored
+            fails += 0 if ok else 1
+            negatives.append({"id": nid, "sabotage": what, "exposed_by": tid, "live_with_sabotage": "ALLOW" if live else "DENY",
+                              "expected": "ALLOW" if by_id[tid][7] else "DENY", "caught": caught, "restored": restored, "ok": ok})
+            print(f"{'PASS' if ok else 'FAIL'}  {nid} broken rule {'caught' if caught else 'NOT caught'} by {tid} "
+                  f"(live {'ALLOW' if live else 'DENY'} vs expected {negatives[-1]['expected']}; {detail}): {what}"
+                  f"{'' if restored else ' - clean ruleset did not restore the expected verdict'}")
     finally:
         if not args.keep:
             lab.teardown()
-    print(f"{len(rows) - fails}/{len(rows)} flows: live nftables probe == expected == ZBFW model")
+    flow_fails = sum(1 for r in rows if not r["ok"])
+    print(f"{len(rows) - flow_fails}/{len(rows)} flows: live nftables probe == expected == ZBFW model")
+    print(f"{sum(1 for n in negatives if n['ok'])}/{len(SABOTAGES)} negative tests: every deliberately broken rule fails verification")
     if args.json:
-        Path(args.json).write_text(json.dumps({"rows": rows, "ruleset": ruleset}, indent=2), encoding="utf-8")
+        Path(args.json).write_text(json.dumps({"rows": rows, "negative_tests": negatives, "ruleset": ruleset}, indent=2),
+                                   encoding="utf-8")
     if args.markdown:
         md = ["| # | Flow | Proto/port | Source | Destination | Expected | Model | Live packet |", "|---|---|---|---|---|---|---|---|"]
         for r in rows:
             md.append(f"| {r['id']} | {r['flow']} | {r['proto'].upper()}{'/' + str(r['port']) if r['port'] else ''} | `{r['src']}` | "
                       f"`{r['dst']}` | {r['expected']} | {r['model']} | {r['live']}{'' if r['ok'] else ' **MISMATCH**'} |")
+        md += ["", "| # | Deliberately broken rule | Exposed by | Live with sabotage | Expected | Caught |", "|---|---|---|---|---|---|"]
+        for n in negatives:
+            md.append(f"| {n['id']} | {n['sabotage']} | {n['exposed_by']} | {n['live_with_sabotage']} | {n['expected']} | "
+                      f"{'yes' if n['caught'] else '**NO**'} |")
         Path(args.markdown).write_text("\n".join(md) + "\n", encoding="utf-8")
     return 1 if fails else 0
 

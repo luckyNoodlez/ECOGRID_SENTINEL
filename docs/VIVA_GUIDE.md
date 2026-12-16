@@ -63,9 +63,26 @@ channel). The codebook id travels in the authenticated `key_id` byte, so a v2.1 
 
 **How does the entropy detector avoid false alarms at sunrise? (v2.1)**
 It now watches six channels (temperature, power, irradiance, SoC, PM2.5, TDS) and scores **residuals** (the change
-against what the physics predicts), not raw deltas, with Miller-Madow bias correction
-H_MM = H + (K-1)/(2 W ln 2), W = 256. Stuck/replay < 0.35 bits, normal 1.40-3.20, fuzzing > 5.00.
+against what the physics predicts), not raw deltas, with Miller-Madow bias correction.
+Stuck/replay < 0.35 bits, normal 1.40-3.20, fuzzing > 5.00.
 Live runs at four times of day at 20 Hz raise zero false alerts; the flood's fuzzed S3 is caught.
+
+*The exact scoring (`EntropyMonitor.java`):*
+- **Channels per node, by sector.** Solar nodes have TEMP, POWER and IRRADIANCE. Battery nodes have TEMP, POWER and SoC. Filtration nodes have TEMP, POWER, PM2.5 and TDS.
+- **One residual per channel.** Each channel gets its own residual and its own window:
+  - First order, `r = x_t - x_(t-1)`, for TEMP, POWER, PM2.5 and TDS.
+  - Second order, `r = x_t - 2x_(t-1) + x_(t-2)`, for irradiance and SoC. This cancels linear ramps such as sunrise or steady charging.
+- **Bins and window.** The residual is rounded to the channel's bin width (8 W/m2 for irradiance, 2 for PM2.5, 1 otherwise). It is then quantised into **K = 64 bins** as `(r + 32) mod 64`, over a sliding window of **W = 256** samples. A channel is not scored until it has 64 samples.
+- **Bias correction.** H_MM = H_plugin + (K_hat - 1) / (2 n ln 2). Here K_hat is the number of *occupied* bins and n is the number of samples in the window (at most 256).
+- **Node verdict.**
+  - FUZZING if *any* channel exceeds 5.00 bits. Uniform noise fills all 64 bins, which gives about 6 bits.
+  - STUCK/REPLAY only if *every* stuck-eligible channel (TEMP, POWER, PM2.5) is below 0.35 bits. A genuinely steady temperature next to a live current is therefore not a false alarm.
+
+*Why a stale replay collapses.* A cloned or compromised RTU that keeps re-signing one frozen snapshot with fresh sequence numbers gets past GCM and the anti-replay window, because every frame is new and validly signed. Its values never change, though. So every residual is 0, all 256 symbols land in bin 32, K_hat = 1, and H_MM = 0 + 0 = 0 bits, below 0.35.
+
+In general, a residual that is roughly Gaussian with standard deviation sigma (in bins) has entropy H ≈ log2(sigma) + log2(sqrt(2 pi e)) ≈ log2(sigma) + 2.05 bits. The normal band 1.40-3.20 corresponds to sigma ≈ 0.65-2.2 bins. When a replay freezes the values, sigma goes to 0, so the entropy falls far below the stuck line.
+
+An exact byte-for-byte replay of an old frame never reaches this stage: the 64-slot anti-replay window drops it.
 
 ## 4. Course 3 - internet architecture (`3_network-cisco/`)
 
@@ -74,6 +91,13 @@ Twice. `tools/verify_acl_matrix.py` evaluates the Cisco config as a model for al
 `tools/acl_netns_probe.py` compiles the same config into a stateful **nftables** ruleset, builds one Linux network
 namespace per address (IPv4 and IPv6 ULA) behind a router namespace, and sends **real UDP/TCP/ICMP packets** for
 every flow, including a reply on an inspected session. CI job `acl-netns-probe` runs it as root.
+
+**How do you know the probe itself can fail? (v2.1)**
+It includes negative tests. After the 28 flows pass, the probe loads deliberately broken rulesets into the same firewall namespace, and verification must fail for each one:
+- **N1** inserts an overly broad permit (RTU B1 -> PostgreSQL, any port) ahead of the zone-pair rules. T05 must turn into a live ALLOW against an expected DENY.
+- **N2** deletes the stateful `established,related` return path. T10's reply from RTU B1 to the gateway must be dropped.
+
+A sabotage the probe does not notice counts as a failure and fails the CI job. After each sabotage the clean ruleset is reloaded and the flow re-probed, to show the firewall is back to the expected verdict. The report prints "2/2 negative tests" next to "28/28 flows".
 
 **Why is the RTU allowed only UDP 5001 out and 5002 in?**
 Least functionality (IEC 62443 FR 5, restricted data flow): the OT zone can reach exactly one DMZ socket, and the
@@ -91,9 +115,18 @@ At-least-once delivery (priority ring + fsync'd WAL replay) plus idempotent upse
 `(node_id, boot_epoch, seq_nonce)`. The live test counts rows = written = distinct keys after a blackout.
 
 **Isn't an fsync per frame slow? (v2.1)**
-It was: 0.95 ms per frame. **Group commit** stages records and syncs once per 64 records or 10 ms, whichever comes
-first: 5,000 spilled frames now take 8 fsyncs. The 10 ms bound keeps the worst-case loss window explicit.
-Proof: section `walGroupCommit` of `GatewayMain --self-test` (356 checks).
+It was: about 0.8-0.95 ms per frame on the demo laptop's SSD, one fsync per spilled frame. **Group commit** stages
+records and syncs once per 64 records or 10 ms, whichever comes first. The 10 ms bound keeps the worst-case loss
+window explicit. Proof: section `walGroupCommit` of `GatewayMain --self-test` (356 checks).
+
+*The exact batching (`CircuitBreakerAndWal.DiskWal`):*
+- **One global queue.** There is a single staging list for the whole gateway, not one per node. Spilled frames from all 12 RTUs join it in arrival order, so the WAL replays in arrival order.
+- **When the committer wakes.** The first staged frame starts a 10 ms clock. The committer thread wakes when 64 frames are staged *or* that clock expires.
+- **What one fsync covers.** When the committer wakes, it takes **everything** staged at that moment and writes it with **one** write plus **one** fsync. The 64 is a wake-up trigger, not a cap on the group.
+- **Backpressure.** If 4,096 frames pile up, the producing thread flushes them itself.
+- **Steady load.** Below 6,400 frames/s, the 10 ms timer fires first, so there are at most 100 fsyncs per second whatever the rate. Above that, every fsync carries at least 64 frames.
+- **Burst (the self-test).** The test pushes 5,000 frames in about 3-10 ms while one fsync takes about 0.8 ms, so frames keep arriving while each sync runs and the next one takes all of them. Three runs gave **3, 5 and 8 fsyncs**, with the largest group between 909 and 2,774 frames, against 5,000 fsyncs in v2.0.
+- **Exact count.** The count depends on disk and scheduler timing, so the test does not assert an exact number. It requires at most 5,000 / 8 = 625 fsyncs, every record read back intact (CRC-32), and arrival order preserved.
 
 **What changes in production mode? (v2.1)**
 The gateway refuses to start (exit 78) with demo keys, a short API token or no TLS keystore; it serves HTTPS from a
@@ -124,6 +157,17 @@ addresses must sit inside their zone's subnet, service bindings must not collide
 **How does the page work from `file://`?**
 Every script is a classic script that attaches to `window`; the Digital Twin re-implements the codec and the SIS
 in JavaScript and is checked against the same golden vectors as C++, Java and Python.
+
+**Who actually enforces safety: the browser, the gateway or the RTU?**
+The **C++ edge RTU is the only authoritative safety enforcement point.** It checks every authenticated downlink command, including LOTO, the 20 % SoC floor, the thermal limits and the operator role, before it touches the plant bus. It returns its verdict in a signed ACK. Its plant bus is fail-safe: a LOTO line that cannot be read counts as locked.
+
+The **JavaScript Digital Twin is a read-only offline simulation**:
+- It has no network path to any RTU and cannot actuate anything.
+- When a gateway is reachable, the page does not consult it at all: commands are POSTed to `/api/command`, and the verdict shown is the one from the RTU's signed ACK.
+- In `file://` mode it only simulates the same rules in browser memory, for teaching and demos.
+- The Java `evaluateEdgeSis` is likewise a mirror used for tests and previews; its own comment says the RTU is authoritative.
+
+Keeping all three copies equal to the golden vectors stops the simulation from drifting away from the real rules. It does not move authority off the RTU.
 
 **Without a build step, how do you catch type errors? (v2.1)**
 JSDoc plus `6_noc-web/types/ecogrid-globals.d.ts`, checked by `tsc --noEmit --checkJs`. The gate proves itself by
