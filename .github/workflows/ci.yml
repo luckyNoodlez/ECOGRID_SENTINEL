@@ -95,10 +95,14 @@ jobs:
         with: { distribution: temurin, java-version: "17", cache: maven }
       - uses: actions/setup-node@v4
         with: { node-version: "20" }
-      - name: PostgreSQL JDBC driver + axe-core
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: PostgreSQL JDBC driver, axe-core, TypeScript, xmlschema
         run: |
           mvn -B -q -f 4_middleware-java/pom.xml dependency:get -Dartifact=org.postgresql:postgresql:42.7.15
           npm install --no-save --prefix . axe-core@4
+          npm install -g typescript@6.0.3
+          pip install "xmlschema>=4,<5" "elementpath>=4,<6"
       - name: Full runner (build, SQL, live chain, browser offline + live)
         env:
           CHROME_PATH: /usr/bin/google-chrome
@@ -113,7 +117,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update -q && sudo apt-get install -y -q nftables iproute2
-      - run: sudo python3 tools/acl_netns_probe.py --markdown
+      - run: |
+          sudo python3 tools/acl_netns_probe.py --markdown /tmp/acl_probe.md
+          cat /tmp/acl_probe.md >> "$GITHUB_STEP_SUMMARY"
 
   compose-e2e:
     name: Docker Compose zones (lab + production overlay)
