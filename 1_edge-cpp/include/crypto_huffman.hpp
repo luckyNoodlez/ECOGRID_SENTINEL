@@ -7,6 +7,7 @@
 // side-channel-hardened one: a production RTU would use its MCU's AES engine or OpenSSL EVP.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -213,7 +214,8 @@ using Fields = std::array<int16_t, NUM_FIELDS>;
 
 class HuffmanCodec {
 public:
-    explicit HuffmanCodec(const std::array<uint8_t, NUM_SYMBOLS>& lengths = topology::kHuffmanBitLengths)
+    HuffmanCodec() : HuffmanCodec(topology::kHuffmanBitLengths) {}
+    explicit HuffmanCodec(const std::array<uint8_t, NUM_SYMBOLS>& lengths)
         : lengths_(lengths) {
         std::array<int, NUM_SYMBOLS> order{};
         for (int i = 0; i < NUM_SYMBOLS; ++i) order[i] = i;
@@ -298,6 +300,7 @@ struct Payload {
     std::array<uint8_t, CIPHER_SLOT> bytes{};
     uint8_t len = 0;
     bool compressed = false;
+    uint8_t codebook_id = 0;   // v2.1: key_id[7:4]
 };
 
 inline Payload raw_payload(const Fields& f) {
@@ -312,6 +315,18 @@ inline Fields fields_from_raw(const uint8_t* b) {
     for (int i = 0; i < NUM_FIELDS; ++i) f[i] = static_cast<int16_t>(load_be16(b + 2 * i));
     return f;
 }
+
+// v2.1: one codec per codebook id (key_id[7:4]); ids >= kNumCodebooks are rejected by open_wire.
+inline const HuffmanCodec& codebook(uint8_t id) {
+    static const std::array<HuffmanCodec, topology::kNumCodebooks> books = [] {
+        std::array<HuffmanCodec, topology::kNumCodebooks> b{};
+        for (std::size_t i = 0; i < topology::kNumCodebooks; ++i) b[i] = HuffmanCodec(topology::kCodebookBitLengths[i]);
+        return b;
+    }();
+    return books[id < topology::kNumCodebooks ? id : 0];
+}
+
+inline uint8_t profile_codebook(topology::Sector s) { return topology::kProfileCodebook[static_cast<std::size_t>(s)]; }
 
 // Key slots (seq % 8 == 0) and frames without a usable reference are raw; otherwise Huffman-code the
 // deltas against the key frame, falling back to raw when the code is > 12 B or not smaller than raw.
@@ -328,20 +343,67 @@ inline Payload choose_payload(const HuffmanCodec& codec, const Fields& fields, u
     return p;
 }
 
+// v2.1 encoder: codes the deltas with codebook 0 and with the node's sector profile codebook and keeps the
+// shorter code (ties -> lower id); raw on key slots, > 12 B or not smaller than raw. Sets p.codebook_id.
+inline Payload choose_payload_v21(uint8_t profile_id, const Fields& fields, uint32_t seq, const Fields* reference) {
+    if (seq % KEYFRAME_INTERVAL == 0 || reference == nullptr) return raw_payload(fields);
+    std::array<int, NUM_FIELDS> deltas{};
+    for (int i = 0; i < NUM_FIELDS; ++i) deltas[i] = wrap16(int(fields[i]) - int((*reference)[i]));
+    const uint8_t ids[2] = {0, profile_id};
+    std::vector<uint8_t> best;
+    uint8_t best_id = 0;
+    bool have = false;
+    for (uint8_t id : ids) {
+        if (have && id == best_id) continue;
+        auto coded = codebook(id).encode(deltas);
+        if (!have || coded.size() < best.size() || (coded.size() == best.size() && id < best_id)) {
+            best = std::move(coded);
+            best_id = id;
+            have = true;
+        }
+    }
+    if (best.size() > CIPHER_SLOT || best.size() >= static_cast<std::size_t>(RAW_PAYLOAD_BYTES)) return raw_payload(fields);
+    Payload p;
+    std::memcpy(p.bytes.data(), best.data(), best.size());
+    p.len = static_cast<uint8_t>(best.size());
+    p.compressed = true;
+    p.codebook_id = best_id;
+    return p;
+}
+
+// Splits a diagnostic message (1..135 bytes) into 12-byte fragment payloads [0xDF, idx<<4|count, id, 9 data].
+inline std::vector<std::array<uint8_t, CIPHER_SLOT>> diag_payloads(uint8_t diag_id, const std::string& message) {
+    std::vector<std::array<uint8_t, CIPHER_SLOT>> out;
+    const std::size_t n = std::min(message.size(), DIAG_DATA_BYTES * DIAG_MAX_FRAGMENTS);
+    if (n == 0) return out;
+    const std::size_t count = (n + DIAG_DATA_BYTES - 1) / DIAG_DATA_BYTES;
+    for (std::size_t i = 0; i < count; ++i) {
+        std::array<uint8_t, CIPHER_SLOT> p{};
+        p[0] = DIAG_MARKER;
+        p[1] = static_cast<uint8_t>((i << 4) | count);
+        p[2] = diag_id;
+        for (std::size_t j = 0; j < DIAG_DATA_BYTES && i * DIAG_DATA_BYTES + j < n; ++j)
+            p[3 + j] = static_cast<uint8_t>(message[i * DIAG_DATA_BYTES + j]);
+        out.push_back(p);
+    }
+    return out;
+}
+
 // =============================================================================================
 // 4. Frame seal / open
 // =============================================================================================
 inline RtuFrame48 seal_frame(const uint8_t key[32], uint8_t node_id, uint8_t key_id, uint16_t boot_epoch,
-                             uint32_t seq, uint32_t unix_ts, const uint8_t* payload, uint8_t payload_len, uint8_t flags) {
+                             uint32_t seq, uint32_t unix_ts, const uint8_t* payload, uint8_t payload_len, uint8_t flags,
+                             uint8_t codebook_id = 0, uint8_t minor = PROTO_MINOR_V21) {
     RtuFrame48 f{};
     store_be16(f.magic_be, FRAME_MAGIC);
-    f.ver_flags = static_cast<uint8_t>(CODEC_VER_1 | (flags & 0xF0));
+    f.ver_flags = static_cast<uint8_t>((minor & 0x0F) | (flags & 0xF0));
     f.node_id = node_id;
     store_be16(f.boot_epoch_be, boot_epoch);
     store_be32(f.seq_nonce_be, seq);
     store_be32(f.unix_ts_be, unix_ts);
     f.payload_len = payload_len;
-    f.key_id = key_id;
+    f.key_id = static_cast<uint8_t>((codebook_id << 4) | (key_id & 0x0F));
     uint8_t padded[CIPHER_SLOT] = {0};
     std::memcpy(padded, payload, payload_len);
     const auto iv = build_gcm_iv(node_id, key_id, boot_epoch, seq, unix_ts);
@@ -367,6 +429,7 @@ struct OpenedFrame {
     OpenStatus status = OpenStatus::CRC32_MISMATCH;
     uint32_t corrected_bits = 0;
     uint8_t flags = 0, node_id = 0, key_id = 0, payload_len = 0;
+    uint8_t minor = 0, codebook_id = 0;   // v2.1
     uint16_t boot_epoch = 0;
     uint32_t seq = 0, unix_ts = 0;
     std::array<uint8_t, CIPHER_SLOT> payload{};
@@ -379,7 +442,7 @@ struct KeyRing {
     const uint8_t* get(uint8_t id) const { return id == KEY_ID_UPLINK ? uplink : (id == KEY_ID_DOWNLINK ? downlink : nullptr); }
 };
 
-// Receiver order: Hamming(7,4) repair -> CRC-32 -> header sanity -> AES-256-GCM verify/decrypt.
+// Receiver order: de-interleave + Hamming(7,4) repair -> CRC-32 -> header sanity -> AES-256-GCM verify/decrypt.
 inline OpenedFrame open_wire(const KeyRing& keys, const uint8_t* wire84) {
     OpenedFrame r;
     r.corrected_bits = fec_decode_84_to_48(wire84, r.frame48.data());
@@ -392,9 +455,14 @@ inline OpenedFrame open_wire(const KeyRing& keys, const uint8_t* wire84) {
     r.seq = load_be32(f + 6);
     r.unix_ts = load_be32(f + 10);
     r.payload_len = f[14];
-    r.key_id = f[15];
+    r.key_id = f[15] & 0x0F;
+    r.codebook_id = static_cast<uint8_t>(f[15] >> 4);
+    r.minor = f[2] & 0x0F;
     const uint8_t* key = keys.get(r.key_id);
-    if ((f[2] & 0x0F) != CODEC_VER_1 || r.node_id > MAX_NODE_ID || r.payload_len < 1 || r.payload_len > CIPHER_SLOT || key == nullptr) {
+    const bool minor_ok = r.minor == CODEC_VER_1 || r.minor == PROTO_MINOR_V21;
+    const bool book_ok = r.codebook_id < topology::kNumCodebooks &&
+                         (r.codebook_id == 0 || (r.minor >= PROTO_MINOR_V21 && (r.flags & FLAG_COMPRESSED)));
+    if (!minor_ok || !book_ok || r.node_id > MAX_NODE_ID || r.payload_len < 1 || r.payload_len > CIPHER_SLOT || key == nullptr) {
         r.status = OpenStatus::INVALID_HEADER_FIELDS;
         return r;
     }
@@ -407,6 +475,13 @@ inline OpenedFrame open_wire(const KeyRing& keys, const uint8_t* wire84) {
     std::memcpy(r.payload.data(), pt, CIPHER_SLOT);
     r.status = OpenStatus::OK;
     return r;
+}
+
+// v2.1 diagnostic fragment: minor >= 2, neither COMPRESSED nor CMD, 12-byte payload starting with 0xDF.
+inline bool is_diag_fragment(const OpenedFrame& o) {
+    if (o.status != OpenStatus::OK || o.minor < PROTO_MINOR_V21 || (o.flags & (FLAG_COMPRESSED | FLAG_CMD_FRAME))) return false;
+    const uint8_t idx = o.payload[1] >> 4, cnt = o.payload[1] & 0x0F;
+    return o.payload_len == CIPHER_SLOT && o.payload[0] == DIAG_MARKER && cnt != 0 && idx < cnt;
 }
 
 // =============================================================================================

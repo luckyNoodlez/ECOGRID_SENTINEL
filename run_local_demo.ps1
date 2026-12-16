@@ -253,7 +253,7 @@ $c = Invoke-Native $Python @("tools\verify_acl_matrix.py")
 if ($c -eq 0) { Add-Result "ACL conduit matrix" "PASS" "every allow/deny flow matches verification_matrix.md" } else { Add-Result "ACL conduit matrix" "FAIL" "exit $c" }
 
 # ------------------------------------------------------------------------------------------ 4. Course 1
-Write-Banner "4/9  Course 1 - C++17 edge RTU (build, 10 golden vectors, daemon self-test)"
+Write-Banner "4/9  Course 1 - C++17 edge RTU (build, 15 golden vectors, daemon self-test)"
 $Build = Join-Path $Root "1_edge-cpp\build"
 $SectorSim = Join-Path $Build "sector_sim$Exe"
 $TestVec = Join-Path $Build "test_vectors_cpp$Exe"

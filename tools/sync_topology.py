@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-EcoGrid Sentinel v2.0 - Single Source of Truth synchroniser.
+EcoGrid Sentinel v2.1 - Single Source of Truth synchroniser.
 
 1. Validates 5_database-sql-xml/xml/campus_microgrid.xml against microgrid_schema.xsd
    (full XSD 1.0 incl. xs:unique/xs:key/xs:keyref via `xmlschema` or `lxml`).
@@ -9,9 +9,10 @@ EcoGrid Sentinel v2.0 - Single Source of Truth synchroniser.
 3. Generates every derived artifact so no layer hand-copies topology:
      1_edge-cpp/include/topology_generated.hpp
      4_middleware-java/src/main/java/com/ecogrid/codec/CodebookV1.java
+     4_middleware-java/src/main/java/com/ecogrid/codec/Codebooks.java   (v2.1: all codebooks by id)
      5_database-sql-xml/03_seed_topology.sql
      6_noc-web/js/topology.generated.js       (SSOT + codebook + golden vectors for file://)
-     shared/test_vectors.json                 (10 golden frame vectors + entropy + NIST vectors)
+     shared/test_vectors.json                 (15 golden frame vectors + entropy + NIST vectors)
 
 Usage:
     python tools/sync_topology.py            # validate + write
@@ -154,10 +155,13 @@ def check_invariants(topo: dict) -> List[str]:
 TS = 1797379200   # 2026-12-16T00:00:00Z
 
 
-def telemetry_vector(vid, name, desc, node_id, epoch, seq, fields, reference, flags, codec, channel, rx_builder=None):
-    payload, compressed = lab.choose_payload(codec, fields, seq, reference)
+SECTOR_OF = {}   # node_id -> sector, filled by build_vectors
+
+
+def telemetry_vector(vid, name, desc, node_id, epoch, seq, fields, reference, flags, codecs, channel, rx_builder=None):
+    payload, compressed, cb = lab.choose_payload_v21(codecs, lab.PROFILE_FOR_SECTOR[SECTOR_OF[node_id]], fields, seq, reference)
     f = flags | (lab.FLAG_COMPRESSED if compressed else 0)
-    frame = lab.seal_frame(TEST_UPLINK_KEY, node_id, 1, epoch, seq, TS + seq, payload, f)
+    frame = lab.seal_frame(TEST_UPLINK_KEY, node_id, 1, epoch, seq, TS + seq, payload, f, codebook_id=cb)
     wire = lab.fec_encode_48_to_84(frame)
     rx = rx_builder(frame, wire) if rx_builder else wire
     return {
@@ -165,8 +169,8 @@ def telemetry_vector(vid, name, desc, node_id, epoch, seq, fields, reference, fl
         "input": {"kind": "telemetry", "node_id": node_id, "key_id": 1, "boot_epoch": epoch, "seq_nonce": seq,
                   "unix_ts": TS + seq, "flags": flags, "fields": fields, "reference_fields": reference},
         "encode_check": True,
-        "expected_encode": {"compressed": compressed, "payload_len": len(payload), "payload_hex": payload.hex(),
-                            "frame48_hex": frame.hex(), "wire84_hex": wire.hex()},
+        "expected_encode": {"compressed": compressed, "codebook_id": cb, "payload_len": len(payload),
+                            "payload_hex": payload.hex(), "frame48_hex": frame.hex(), "wire84_hex": wire.hex()},
         "channel": channel, "rx_wire84_hex": rx.hex(),
     }
 
@@ -182,14 +186,14 @@ def command_vector(vid, name, desc, topo, target, opcode, arg_x10, role, epoch, 
                   "unix_ts": TS + seq, "flags": lab.FLAG_CMD_FRAME,
                   "command": {"opcode": opcode, "target_node": target, "arg_x10": arg_x10, "operator_role": role}},
         "encode_check": True,
-        "expected_encode": {"compressed": False, "payload_len": len(payload), "payload_hex": payload.hex(),
-                            "frame48_hex": frame.hex(), "wire84_hex": wire.hex()},
+        "expected_encode": {"compressed": False, "codebook_id": 0, "payload_len": len(payload),
+                            "payload_hex": payload.hex(), "frame48_hex": frame.hex(), "wire84_hex": wire.hex()},
         "channel": {"type": "clean"}, "rx_wire84_hex": wire.hex(),
         "sis": {"current_temp_c": temp_c, "expected_verdict": lab.SIS_NAMES[verdict], "expected_code": verdict},
     }
 
 
-def expected_decode(vec, codec):
+def expected_decode(vec, codecs):
     keys = {1: TEST_UPLINK_KEY, 2: TEST_DOWNLINK_KEY}
     try:
         res = lab.open_wire(keys, bytes.fromhex(vec["rx_wire84_hex"]))
@@ -198,10 +202,13 @@ def expected_decode(vec, codec):
         return {"status": e.code, "corrected_bits": repairs}
     out = {"status": "OK", "corrected_bits": res["repairs"], "flags": res["flags"], "node_id": res["node_id"],
            "boot_epoch": res["boot_epoch"], "seq_nonce": res["seq"], "key_id": res["key_id"],
-           "payload_hex": res["payload"].hex()}
-    if vec["input"]["kind"] == "telemetry":
+           "minor": res["minor"], "codebook_id": res["codebook_id"], "payload_hex": res["payload"].hex()}
+    if res["diag"] is not None:
+        idx, cnt, did, data = res["diag"]
+        out["diag"] = {"index": idx, "count": cnt, "diag_id": did, "data_hex": data.hex()}
+    elif vec["input"]["kind"] == "telemetry":
         if res["flags"] & lab.FLAG_COMPRESSED:
-            deltas = codec.decode_deltas(res["payload"], lab.NUM_FIELDS)
+            deltas = codecs[res["codebook_id"]].decode_deltas(res["payload"], lab.NUM_FIELDS)
             out["fields"] = [lab.to_int16(r + d) for r, d in zip(vec["input"]["reference_fields"], deltas)]
         else:
             out["fields"] = lab.decode_raw_fields(res["payload"])
@@ -209,8 +216,10 @@ def expected_decode(vec, codec):
     return out
 
 
-def build_vectors(topo: dict, lengths: List[int]) -> dict:
-    codec = lab.HuffmanCodec(lengths)
+def build_vectors(topo: dict, lengths: List[int], books: List[List[int]]) -> dict:
+    codec = [lab.HuffmanCodec(b) for b in books]
+    for n in topo["nodes"]:
+        SECTOR_OF[n["id"]] = n["sector"]
     v = []
     v.append(telemetry_vector(
         "V01", "solar_keyframe_raw", "S1 key frame (seq % 8 == 0) is always raw: 5 x int16 big-endian = 10 B.",
@@ -221,12 +230,12 @@ def build_vectors(topo: dict, lengths: List[int]) -> dict:
     v.append(telemetry_vector(
         "V03", "battery_critical_soc_floor", "B2 reports SoC 19.4 % (< 20 % floor): CRITICAL flag set, delta coded.",
         5, 3, 77, [7334, -762, 334, 194, 0], [7336, -760, 333, 195, 0], lab.FLAG_CRITICAL, codec, {"type": "clean"}))
-    single_flips = [cw * 7 + (cw * 3) % 7 for cw in (0, 11, 23, 37, 48, 59, 70, 82, 95)]
+    single_flips = [lab.codeword_bit(cw, (cw * 3) % 7) for cw in (0, 11, 23, 37, 48, 59, 70, 82, 95)]
     v.append(telemetry_vector(
         "V04", "filtration_hamming_repair", "F3 dust-storm key frame; 9 single-bit errors in 9 codewords are all repaired.",
         10, 3, 4096, [4002, 1617, 386, 2181, 152], None, lab.FLAG_CRITICAL, codec,
         {"type": "bit_flips", "bits": single_flips}, lambda fr, w: lab.flip_bits(w, single_flips)))
-    double = [5 * 7 + 1, 5 * 7 + 4]
+    double = [lab.codeword_bit(5, 1), lab.codeword_bit(5, 4)]
     v.append(telemetry_vector(
         "V05", "burst_uncorrectable_crc", "Same F3 frame with 2 flips inside codeword 5: Hamming mis-corrects, CRC-32 rejects.",
         10, 3, 4096, [4002, 1617, 386, 2181, 152], None, lab.FLAG_CRITICAL, codec,
@@ -260,20 +269,82 @@ def build_vectors(topo: dict, lengths: List[int]) -> dict:
         "input": {"kind": "telemetry", "node_id": 12, "key_id": 1, "boot_epoch": 3, "seq_nonce": 9,
                   "unix_ts": TS + 9, "flags": 0, "fields": [6000, 1500, 500, 800, 0], "reference_fields": None},
         "encode_check": False,
-        "expected_encode": {"compressed": False, "payload_len": 10, "payload_hex": forged_payload.hex(),
+        "expected_encode": {"compressed": False, "codebook_id": 0, "payload_len": 10, "payload_hex": forged_payload.hex(),
                             "frame48_hex": forged.hex(), "wire84_hex": fw.hex()},
         "channel": {"type": "forged_header"}, "rx_wire84_hex": fw.hex(),
+    })
+    # ---- v2.1 vectors
+    burst = list(range(300, 340))            # 40 adjacent wire bits: each lands in a different codeword
+    v.append(telemetry_vector(
+        "V11", "rf_burst_interleaved", "F1 key frame hit by a 40-bit RF burst: the 96x7 interleaver spreads it to 40 codewords, all repaired.",
+        8, 3, 2048, [4001, 1125, 349, 241, 151], None, 0, codec,
+        {"type": "bit_flips", "bits": burst}, lambda fr, w: lab.flip_bits(w, burst)))
+    batt_ref = [7408, 568, 302, 812, 0]
+    batt = None
+    for dv, di, dt, ds in ((0, 0, 0, 1), (0, 1, 0, 1), (1, 0, 0, 1), (0, 0, 1, 1), (-1, 1, 0, 1), (1, 1, 0, 1), (0, 1, 1, 1), (2, 1, 0, 1)):
+        cand = [batt_ref[0] + dv, batt_ref[1] + di, batt_ref[2] + dt, batt_ref[3] + ds, 0]
+        _p, comp, cb = lab.choose_payload_v21(codec, 2, cand, 4099, batt_ref)
+        if comp and cb == 2:
+            batt = cand
+            break
+    assert batt is not None, "no battery delta frame where the trained profile codebook wins"
+    v.append(telemetry_vector(
+        "V12", "battery_profile_codebook", "B3 delta frame coded with the trained BATTERY_VAULT codebook (id 2 in key_id[7:4]).",
+        6, 3, 4099, batt, batt_ref, 0, codec, {"type": "clean"}))
+    diag_msg = b"B3 SIS: SoC floor 20% hold"
+    diag_pl = lab.diag_payloads(0x2A, diag_msg)[0]
+    dframe = lab.seal_frame(TEST_UPLINK_KEY, 6, 1, 3, 4100, TS + 4100, diag_pl, 0)
+    dwire = lab.fec_encode_48_to_84(dframe)
+    v.append({
+        "id": "V13", "name": "diagnostic_fragment", "description":
+        "Fragment 0 of a 3-fragment RTU diagnostic message (marker 0xDF, 9 data bytes per fragment, minor version 2).",
+        "input": {"kind": "diagnostic", "node_id": 6, "key_id": 1, "boot_epoch": 3, "seq_nonce": 4100,
+                  "unix_ts": TS + 4100, "flags": 0, "diag_id": 0x2A, "message_hex": diag_msg.hex()},
+        "encode_check": True,
+        "expected_encode": {"compressed": False, "codebook_id": 0, "payload_len": 12, "payload_hex": diag_pl.hex(),
+                            "frame48_hex": dframe.hex(), "wire84_hex": dwire.hex()},
+        "channel": {"type": "clean"}, "rx_wire84_hex": dwire.hex(),
+    })
+    bad_cb = lab.seal_frame(TEST_UPLINK_KEY, 1, 1, 3, 2051, TS + 2051, bytes.fromhex("5a5a5a"), lab.FLAG_COMPRESSED, codebook_id=9)
+    bw = lab.fec_encode_48_to_84(bad_cb)
+    v.append({
+        "id": "V14", "name": "unknown_codebook_rejected", "description":
+        "Authentic-looking compressed frame naming codebook 9 (only 0..3 exist): rejected on header checks.",
+        "input": {"kind": "telemetry", "node_id": 1, "key_id": 1, "boot_epoch": 3, "seq_nonce": 2051,
+                  "unix_ts": TS + 2051, "flags": lab.FLAG_COMPRESSED, "fields": None, "reference_fields": None},
+        "encode_check": False,
+        "expected_encode": {"compressed": True, "codebook_id": 9, "payload_len": 3, "payload_hex": "5a5a5a",
+                            "frame48_hex": bad_cb.hex(), "wire84_hex": bw.hex()},
+        "channel": {"type": "forged_header"}, "rx_wire84_hex": bw.hex(),
+    })
+    legacy_payload = lab.encode_raw_fields([6125, 1630, 561, 848, 0])
+    legacy = lab.seal_frame(TEST_UPLINK_KEY, 0, 1, 3, 1032, TS + 1032, legacy_payload, 0, minor=lab.CODEC_VER_1)
+    lw = lab.fec_encode_48_to_84(legacy)
+    v.append({
+        "id": "V15", "name": "minor_version_1_accepted", "description":
+        "Raw S1 frame whose header says protocol minor 1 (v2.0 semantics): still accepted by v2.1 receivers.",
+        "input": {"kind": "telemetry", "node_id": 0, "key_id": 1, "boot_epoch": 3, "seq_nonce": 1032,
+                  "unix_ts": TS + 1032, "flags": 0, "fields": [6125, 1630, 561, 848, 0], "reference_fields": None,
+                  "minor": 1},
+        "encode_check": True,
+        "expected_encode": {"compressed": False, "codebook_id": 0, "payload_len": 10, "payload_hex": legacy_payload.hex(),
+                            "frame48_hex": legacy.hex(), "wire84_hex": lw.hex()},
+        "channel": {"type": "clean"}, "rx_wire84_hex": lw.hex(),
     })
     for vec in v:
         vec["expected_decode"] = expected_decode(vec, codec)
 
-    expect_status = ["OK", "OK", "OK", "OK", "CRC32_MISMATCH", "GCM_AUTH_FAILED", "OK", "OK", "OK", "INVALID_HEADER_FIELDS"]
+    expect_status = ["OK", "OK", "OK", "OK", "CRC32_MISMATCH", "GCM_AUTH_FAILED", "OK", "OK", "OK", "INVALID_HEADER_FIELDS",
+                     "OK", "OK", "OK", "INVALID_HEADER_FIELDS", "OK"]
     for vec, st in zip(v, expect_status):
         assert vec["expected_decode"]["status"] == st, (vec["id"], vec["expected_decode"])
     assert v[1]["expected_encode"]["compressed"] and not v[8]["expected_encode"]["compressed"]
     assert v[3]["expected_decode"]["corrected_bits"] == 9
     assert v[6]["sis"]["expected_verdict"] == "REJECT_BATTERY_DOD_LIMIT"
     assert v[7]["sis"]["expected_verdict"] == "REJECT_MAINTENANCE_LOTO"
+    assert v[10]["expected_decode"]["corrected_bits"] == 40
+    assert v[11]["expected_decode"]["codebook_id"] == 2 and v[11]["expected_encode"]["compressed"]
+    assert v[12]["expected_decode"]["diag"]["count"] == 3 and v[14]["expected_decode"]["minor"] == 1
 
     rng = random.Random(62443)
     ent = []
@@ -288,15 +359,19 @@ def build_vectors(topo: dict, lengths: List[int]) -> dict:
                     "expected_h_mm": round(hmm, 6), "expected_class": cls})
 
     return {
-        "schema": "ecogrid-test-vectors/v1",
-        "codec_version": "codec_v1",
+        "schema": "ecogrid-test-vectors/v2",
+        "codec_version": "codec_v2.1",
         "generated_by": "tools/sync_topology.py (reference codec: 2_coding-infotheory/entropy_and_fec_lab.py)",
         "keys": {"uplink_key_id": 1, "uplink_hex": TEST_UPLINK_KEY.hex(),
                  "downlink_key_id": 2, "downlink_hex": TEST_DOWNLINK_KEY.hex(),
                  "note": "TEST KEYS ONLY. Never deploy these values."},
         "codebook_bit_lengths": lengths,
+        "codebooks": books,
         "constants": {"frame_bytes": 48, "wire_bytes": 84, "magic": "4847", "keyframe_interval": 8,
-                      "raw_payload_bytes": 10, "cipher_slot_bytes": 12,
+                      "raw_payload_bytes": 10, "cipher_slot_bytes": 12, "proto_minor": lab.PROTO_MINOR_V21,
+                      "supported_minors": list(lab.SUPPORTED_MINORS), "interleave_depth": lab.INTERLEAVE_DEPTH,
+                      "diag_marker": lab.DIAG_MARKER, "num_codebooks": len(books),
+                      "profile_codebook": dict(lab.PROFILE_FOR_SECTOR),
                       "flags": {"COMPRESSED": 16, "CRITICAL": 32, "CMD_FRAME": 64, "INTERLOCK_VIOLATION": 128}},
         "nist": {
             "aes256_fips197": {"key_hex": bytes(range(32)).hex(), "plaintext_hex": "00112233445566778899aabbccddeeff",
@@ -326,7 +401,7 @@ def cnum(x):
     return "0.0" if x is None else repr(float(x))
 
 
-def emit_cpp(topo: dict, lengths: List[int]) -> str:
+def emit_cpp(topo: dict, lengths: List[int], books: List[List[int]]) -> str:
     rows = []
     for n in topo["nodes"]:
         rows.append('    NodeSpec{{{id}, "{code}", Sector::{sector}, "{name}", {cap}, "{unit}", {mt}, {soc}, {dod}, {pm}, {tds}, {lock}, {maint}, "{v4}", "{v6}"}},'.format(
@@ -340,6 +415,7 @@ def emit_cpp(topo: dict, lengths: List[int]) -> str:
         "// " + HEADER_NOTE,
         "#pragma once",
         "#include <array>",
+        "#include <cstddef>",
         "#include <cstdint>",
         "",
         "namespace ecogrid::topology {",
@@ -376,6 +452,15 @@ def emit_cpp(topo: dict, lengths: List[int]) -> str:
         "// codec_v1 canonical Huffman bit lengths, symbols 0..30 = delta -15..+15, 31 = ESC",
         "inline constexpr std::array<uint8_t, 32> kHuffmanBitLengths = {{" + ", ".join(map(str, lengths)) + "}};",
         "",
+        "// v2.1 codebooks by id (frame key_id[7:4]): 0 = codec_v1, 1 = solar_bank, 2 = battery_vault, 3 = filtration_bay",
+        "inline constexpr std::size_t kNumCodebooks = {};".format(len(books)),
+        "inline constexpr std::array<std::array<uint8_t, 32>, {}> kCodebookBitLengths = {{{{".format(len(books)),
+        *["    {{" + ", ".join(map(str, b)) + "}}," for b in books],
+        "}};",
+        "// profile codebook per Sector (SOLAR_BANK, BATTERY_VAULT, FILTRATION_BAY)",
+        "inline constexpr std::array<uint8_t, 3> kProfileCodebook = {{" + ", ".join(
+            str(lab.PROFILE_FOR_SECTOR[s]) for s in ("SOLAR_BANK", "BATTERY_VAULT", "FILTRATION_BAY")) + "}};",
+        "",
         "} // namespace ecogrid::topology",
         "",
     ])
@@ -404,6 +489,27 @@ def sql_str(s):
 
 def sql_num(x):
     return "NULL" if x is None else "{:.2f}".format(x)
+
+
+def emit_java_books(books: List[List[int]]) -> str:
+    return "\n".join([
+        "// " + HEADER_NOTE,
+        "package com.ecogrid.codec;",
+        "",
+        "/** v2.1 canonical Huffman codebooks by id (frame key_id[7:4]): 0 = codec_v1, 1..3 = trained sector profiles. */",
+        "public final class Codebooks {",
+        "    private Codebooks() { }",
+        "",
+        "    public static final int COUNT = {};".format(len(books)),
+        "    /** profile codebook per sector: SOLAR_BANK, BATTERY_VAULT, FILTRATION_BAY. */",
+        "    public static final int[] PROFILE = {" + ", ".join(
+            str(lab.PROFILE_FOR_SECTOR[s]) for s in ("SOLAR_BANK", "BATTERY_VAULT", "FILTRATION_BAY")) + "};",
+        "    public static final int[][] BIT_LENGTHS = {",
+        *["        {" + ", ".join(map(str, b)) + "}," for b in books],
+        "    };",
+        "}",
+        "",
+    ])
 
 
 def emit_sql(topo: dict) -> str:
@@ -458,7 +564,7 @@ def emit_sql(topo: dict) -> str:
     return "\n".join(out)
 
 
-def emit_js(topo: dict, lengths: List[int], vectors: dict) -> str:
+def emit_js(topo: dict, lengths: List[int], books: List[List[int]], vectors: dict) -> str:
     js_topo = {
         "metadata": topo["metadata"],
         "zones": topo["zones"],
@@ -475,7 +581,8 @@ def emit_js(topo: dict, lengths: List[int], vectors: dict) -> str:
         "(function (global) {",
         "  \"use strict\";",
         "  global.ECOGRID_TOPOLOGY = " + json.dumps(js_topo, separators=(",", ":")) + ";",
-        "  global.ECOGRID_CODEBOOK = {version: \"codec_v1\", keyframeInterval: 8, bitLengths: " + json.dumps(lengths) + "};",
+        "  global.ECOGRID_CODEBOOK = {version: \"codec_v1\", keyframeInterval: 8, bitLengths: " + json.dumps(lengths)
+        + ", books: " + json.dumps(books) + ", profile: " + json.dumps(lab.PROFILE_FOR_SECTOR, separators=(",", ":")) + "};",
         "  global.ECOGRID_TEST_VECTORS = " + json.dumps(vectors, separators=(",", ":")) + ";",
         "})(window);",
         "",
@@ -495,13 +602,15 @@ def main() -> int:
         return 1
     lab.nist_self_test()
     lengths = lab.load_codebook()
-    vectors = build_vectors(topo, lengths)
+    books = lab.load_codebooks()
+    vectors = build_vectors(topo, lengths, books)
 
     outputs: Dict[str, str] = {
-        os.path.join(ROOT, "1_edge-cpp", "include", "topology_generated.hpp"): emit_cpp(topo, lengths),
+        os.path.join(ROOT, "1_edge-cpp", "include", "topology_generated.hpp"): emit_cpp(topo, lengths, books),
         os.path.join(ROOT, "4_middleware-java", "src", "main", "java", "com", "ecogrid", "codec", "CodebookV1.java"): emit_java(lengths),
+        os.path.join(ROOT, "4_middleware-java", "src", "main", "java", "com", "ecogrid", "codec", "Codebooks.java"): emit_java_books(books),
         os.path.join(ROOT, "5_database-sql-xml", "03_seed_topology.sql"): emit_sql(topo),
-        os.path.join(ROOT, "6_noc-web", "js", "topology.generated.js"): emit_js(topo, lengths, vectors),
+        os.path.join(ROOT, "6_noc-web", "js", "topology.generated.js"): emit_js(topo, lengths, books, vectors),
         os.path.join(ROOT, "shared", "test_vectors.json"): json.dumps(vectors, indent=2) + "\n",
     }
     stale = []

@@ -1,6 +1,7 @@
 package com.ecogrid;
 
 import com.ecogrid.api.NocHttpBridge;
+import com.ecogrid.codec.Codebooks;
 import com.ecogrid.codec.WireCodec;
 import com.ecogrid.codec.WireCodec.Opened;
 import com.ecogrid.config.Topology;
@@ -183,6 +184,14 @@ final class SelfTest {
         boolean same = lens.size() == mine.length;
         for (int i = 0; same && i < mine.length; i++) same = ((Number) lens.get(i)).intValue() == mine[i];
         check(same, "Huffman codebook_v1 bit lengths match");
+        List<Object> books = (List<Object>) doc.get("codebooks");
+        boolean sameBooks = books != null && books.size() == WireCodec.numCodebooks();
+        for (int b = 0; sameBooks && b < books.size(); b++) {
+            int[] mb = WireCodec.codebookLengths(b);
+            List<Object> jb = (List<Object>) books.get(b);
+            for (int i = 0; sameBooks && i < mb.length; i++) sameBooks = ((Number) jb.get(i)).intValue() == mb[i];
+        }
+        check(sameBooks, "v2.1 codebooks 0..3 bit lengths match Codebooks.java");
         System.out.println("    NIST AES-256 / GCM TC16 / CRC-32 / codebook: OK");
 
         int framePass = 0;
@@ -198,7 +207,12 @@ final class SelfTest {
                 byte[] payload;
                 int len;
                 int flags = (int) MiniJson.num(in, "flags", 0);
-                if ("command".equals(in.get("kind"))) {
+                int codebookId = 0;
+                int minor = (int) MiniJson.num(in, "minor", WireCodec.PROTO_MINOR_V21);
+                if ("diagnostic".equals(in.get("kind"))) {
+                    payload = WireCodec.diagPayloads((int) MiniJson.num(in, "diag_id", 0), MiniJson.unhex((String) in.get("message_hex"))).get(0);
+                    len = WireCodec.CIPHER_SLOT;
+                } else if ("command".equals(in.get("kind"))) {
                     Map<String, Object> c = (Map<String, Object>) in.get("command");
                     payload = new WireCodec.DownlinkCommand((int) MiniJson.num(c, "opcode", 0), (int) MiniJson.num(c, "target_node", 0),
                             (int) MiniJson.num(c, "arg_x10", 0), (int) MiniJson.num(c, "operator_role", 0)).serialize();
@@ -206,8 +220,11 @@ final class SelfTest {
                 } else {
                     int[] fields = ints((List<Object>) in.get("fields"));
                     int[] ref = in.get("reference_fields") == null ? null : ints((List<Object>) in.get("reference_fields"));
-                    WireCodec.Payload p = WireCodec.choosePayload(fields, MiniJson.num(in, "seq_nonce", 0), ref);
+                    int profile = WireCodec.profileCodebook(topo.node((int) MiniJson.num(in, "node_id", 0)).sector());
+                    WireCodec.Payload p = WireCodec.choosePayloadV21(profile, fields, MiniJson.num(in, "seq_nonce", 0), ref);
                     check(p.compressed() == Boolean.TRUE.equals(ee.get("compressed")), id + " compressed decision");
+                    check(p.codebookId() == MiniJson.num(ee, "codebook_id", -1), id + " codebook id " + p.codebookId());
+                    codebookId = p.codebookId();
                     payload = p.bytes();
                     len = p.len();
                     if (p.compressed()) flags |= WireCodec.FLAG_COMPRESSED;
@@ -216,7 +233,7 @@ final class SelfTest {
                 check(MiniJson.hex(payload, 0, len).equals(ee.get("payload_hex")), id + " payload bytes");
                 byte[] frame = WireCodec.sealFrame(keys.get(keyId), (int) MiniJson.num(in, "node_id", 0), keyId,
                         (int) MiniJson.num(in, "boot_epoch", 0), MiniJson.num(in, "seq_nonce", 0), MiniJson.num(in, "unix_ts", 0),
-                        payload, len, flags);
+                        payload, len, flags, codebookId, minor);
                 check(MiniJson.hex(frame).equals(ee.get("frame48_hex")), id + " sealed 48 B frame (AES-GCM + CRC)");
                 if (ee.get("wire84_hex") != null) check(MiniJson.hex(WireCodec.fecEncode(frame)).equals(ee.get("wire84_hex")), id + " Hamming 84 B wire");
             }
@@ -229,13 +246,22 @@ final class SelfTest {
             if (ed.containsKey("boot_epoch")) check(op.bootEpoch == MiniJson.num(ed, "boot_epoch", -1), id + " boot_epoch");
             if (ed.containsKey("seq_nonce")) check(op.seq == MiniJson.num(ed, "seq_nonce", -1), id + " seq_nonce");
             if (ed.containsKey("key_id")) check(op.keyId == MiniJson.num(ed, "key_id", -1), id + " key_id");
+            if (ed.containsKey("minor")) check(op.minor == MiniJson.num(ed, "minor", -1), id + " protocol minor");
+            if (ed.containsKey("codebook_id")) check(op.codebookId == MiniJson.num(ed, "codebook_id", -1), id + " codebook id");
+            if ("OK".equals(ed.get("status"))) check(op.isDiagFragment() == ed.containsKey("diag"), id + " diagnostic fragment detection");
+            if (ed.containsKey("diag") && op.payload != null) {
+                Map<String, Object> dg = (Map<String, Object>) ed.get("diag");
+                check(((op.payload[1] >> 4) & 0x0F) == MiniJson.num(dg, "index", -1) && (op.payload[1] & 0x0F) == MiniJson.num(dg, "count", -1)
+                        && (op.payload[2] & 0xFF) == MiniJson.num(dg, "diag_id", -1)
+                        && MiniJson.hex(op.payload, 3, WireCodec.DIAG_DATA_BYTES).equals(dg.get("data_hex")), id + " diagnostic fragment fields");
+            }
             if (ed.containsKey("payload_hex") && op.payload != null) {
                 check(MiniJson.hex(op.payload, 0, op.payloadLen).equals(ed.get("payload_hex")), id + " decrypted payload");
             }
             if (ed.containsKey("fields") && op.payload != null) {
                 int[] got;
                 if (op.isCompressed()) {
-                    int[] d = WireCodec.huffmanDecode(op.payload, op.payloadLen);
+                    int[] d = WireCodec.huffmanDecode(op.codebookId, op.payload, op.payloadLen);
                     int[] ref = ints((List<Object>) in.get("reference_fields"));
                     got = new int[WireCodec.NUM_FIELDS];
                     for (int i = 0; d != null && i < got.length; i++) got[i] = WireCodec.wrap16(ref[i] + d[i]);
@@ -260,7 +286,7 @@ final class SelfTest {
             if (ok) framePass++;
             System.out.printf("    [%s] %s %-28s -> %s%s%n", ok ? "PASS" : "FAIL", id, v.get("name"), op.status, sis);
         }
-        check(framePass == 10 && fv.size() == 10, "10/10 frame vectors");
+        check(framePass == fv.size() && fv.size() >= 15, framePass + "/" + fv.size() + " frame vectors");
         int entPass = 0;
         for (Object o : (List<Object>) doc.get("entropy_vectors")) {
             Map<String, Object> e = (Map<String, Object>) o;
@@ -319,10 +345,12 @@ final class SelfTest {
         }
 
         byte[] frame(int[] fields, int extraFlags) {
-            WireCodec.Payload p = WireCodec.choosePayload(fields, seq, seq % WireCodec.KEYFRAME_INTERVAL == 0 ? null : keyFields);
+            WireCodec.Payload p = WireCodec.choosePayloadV21(Codebooks.PROFILE[node / 4], fields, seq,
+                    seq % WireCodec.KEYFRAME_INTERVAL == 0 ? null : keyFields);
             if (seq % WireCodec.KEYFRAME_INTERVAL == 0) keyFields = fields.clone();
             int flags = extraFlags | (p.compressed() ? WireCodec.FLAG_COMPRESSED : 0);
-            byte[] f = WireCodec.sealFrame(key, node, WireCodec.KEY_ID_UPLINK, epoch, seq, 1_797_380_000L + seq, p.bytes(), p.len(), flags);
+            byte[] f = WireCodec.sealFrame(key, node, WireCodec.KEY_ID_UPLINK, epoch, seq, 1_797_380_000L + seq, p.bytes(), p.len(), flags,
+                    p.codebookId(), WireCodec.PROTO_MINOR_V21);
             seq++;
             sentFrames.add(f);
             return f;
@@ -366,7 +394,7 @@ final class SelfTest {
         int[] f0 = {6105, 1601, temp, 851, 0};
         byte[] wire = s1.wire(f0, 0);
         byte[] noisy = wire.clone();
-        for (int cw = 0; cw < 30; cw++) flipBit(noisy, cw * 7 + rnd.nextInt(7));
+        for (int cw = 0; cw < 30; cw++) flipBit(noisy, WireCodec.codewordBit(cw, rnd.nextInt(7)));
         long repBefore = p.fecBitsRepaired.get();
         check(p.process(noisy, 84, "10.0.1.11:40000") == IngestPipeline.Outcome.ACCEPTED, "30 single-bit errors repaired, frame accepted");
         check(p.fecBitsRepaired.get() - repBefore == 30, "30 bits counted as repaired");
@@ -374,8 +402,8 @@ final class SelfTest {
         check(p.process(wire, 84, "10.0.1.11:40000") == IngestPipeline.Outcome.REPLAY, "verbatim replay rejected by anti-replay");
         // burst: 2 errors in one codeword -> miscorrection -> CRC-32 catches it
         byte[] burst = s1.wire(f0, 0);
-        flipBit(burst, 7 * 20);
-        flipBit(burst, 7 * 20 + 3);
+        flipBit(burst, WireCodec.codewordBit(20, 0));
+        flipBit(burst, WireCodec.codewordBit(20, 3));
         check(p.process(burst, 84, "10.0.1.11:40000") == IngestPipeline.Outcome.CRC, "2-bit burst in one codeword -> CRC-32 reject");
         // MITM: ciphertext bit flipped, CRC recomputed -> GCM tag rejects
         byte[] fr = s1.frame(f0, 0);
@@ -422,6 +450,50 @@ final class SelfTest {
         check(p.process(WireCodec.fecEncode(ack), 84, "10.0.1.32:40000") == IngestPipeline.Outcome.ACK, "ACK frame routed to command bus");
         check(lastAck.get() != null && lastAck.get().verdict() == WireCodec.SisVerdict.REJECT_MAINTENANCE_LOTO && lastAck.get().commandSeq() == 42,
                 "ACK carries REJECT_MAINTENANCE_LOTO for command 42");
+
+        // v2.1: a 60-bit RF burst of adjacent wire bits is spread over 60 codewords by the 96 x 7 interleaver
+        long accBefore = p.accepted.get();
+        SimRtu f1 = new SimRtu(keys.uplink(), 8, 5, 0);
+        byte[] bw = f1.wire(new int[] {4001, 1125, 349, 241, 151}, 0);
+        for (int b = 200; b < 260; b++) flipBit(bw, b);
+        long rb = p.fecBitsRepaired.get();
+        check(p.process(bw, 84, "10.0.1.31:40000") == IngestPipeline.Outcome.ACCEPTED && p.fecBitsRepaired.get() - rb == 60,
+                "60-bit RF burst repaired by the interleaver, frame accepted");
+        byte[] v20 = WireCodec.fecEncode(WireCodec.fromFrame48(f1.sentFrames.get(0)).frame48, 1);
+        flipBit(v20, 200); flipBit(v20, 201); flipBit(v20, 202);
+        check(WireCodec.openWire(keys, v20).status == WireCodec.Status.CRC32_MISMATCH, "same burst without interleaving (depth 1) is not repairable");
+        // v2.1: battery deltas coded with the trained BATTERY_VAULT codebook (key_id[7:4] = 2)
+        SimRtu b3 = new SimRtu(keys.uplink(), 6, 5, 0);
+        p.process(b3.wire(new int[] {7408, 568, 302, 812, 0}, 0), 84, "10.0.1.23:40000");
+        long cb2 = p.codebookFrames[2].get();
+        check(p.process(b3.wire(new int[] {7408, 568, 302, 813, 0}, 0), 84, "10.0.1.23:40000") == IngestPipeline.Outcome.ACCEPTED
+                && p.codebookFrames[2].get() == cb2 + 1 && p.nodes[6].fields[3] == 813, "B3 delta frame decoded with profile codebook 2");
+        // v2.1: diagnostic message in 3 authenticated fragments, delivered out of order, reassembled once
+        List<byte[]> frags = WireCodec.diagPayloads(7, "B3 SIS: SoC floor 20% hold".getBytes(StandardCharsets.US_ASCII));
+        int[] order = {2, 0, 1};
+        IngestPipeline.Outcome last = null;
+        for (int k : order) {
+            byte[] df = WireCodec.sealFrame(keys.uplink(), 6, 1, 5, b3.seq + k, 1_797_380_500L, frags.get(k), 12, 0);
+            last = p.process(WireCodec.fecEncode(df), 84, "10.0.1.23:40000");
+        }
+        b3.seq += 3;
+        List<Map<String, Object>> diags = p.diagnostics.recent(1);
+        check(last == IngestPipeline.Outcome.DIAG && p.diagMessages.get() == 1 && !diags.isEmpty()
+                && "B3 SIS: SoC floor 20% hold".equals(diags.get(0).get("text")), "26-byte RTU diagnostic reassembled from 3 out-of-order fragments");
+        byte[] dupe = WireCodec.sealFrame(keys.uplink(), 6, 1, 5, b3.seq - 3, 1_797_380_500L, frags.get(0), 12, 0);
+        check(p.process(WireCodec.fecEncode(dupe), 84, "10.0.1.23:40000") == IngestPipeline.Outcome.REPLAY && p.diagMessages.get() == 1,
+                "replayed diagnostic fragment rejected by anti-replay");
+        // v2.1: unknown codebook id and unsupported minor version are header rejects
+        byte[] badBook = WireCodec.sealFrame(keys.uplink(), 6, 1, 5, b3.seq++, 1_797_380_600L, new byte[] {1, 2, 3}, 3,
+                WireCodec.FLAG_COMPRESSED, 9, WireCodec.PROTO_MINOR_V21);
+        check(p.process(WireCodec.fecEncode(badBook), 84, "10.0.1.23:40000") == IngestPipeline.Outcome.HEADER, "codebook id 9 -> header reject");
+        byte[] badMinor = WireCodec.sealFrame(keys.uplink(), 6, 1, 5, b3.seq++, 1_797_380_600L, new byte[10], 10, 0, 0, 3);
+        check(p.process(WireCodec.fecEncode(badMinor), 84, "10.0.1.23:40000") == IngestPipeline.Outcome.HEADER, "protocol minor 3 -> header reject");
+        byte[] book1OnMinor1 = WireCodec.sealFrame(keys.uplink(), 6, 1, 5, b3.seq++, 1_797_380_600L, new byte[] {1, 2, 3}, 3,
+                WireCodec.FLAG_COMPRESSED, 1, WireCodec.CODEC_VER_1);
+        check(p.process(WireCodec.fecEncode(book1OnMinor1), 84, "10.0.1.23:40000") == IngestPipeline.Outcome.HEADER,
+                "codebook nibble on a minor-1 (v2.0) frame -> header reject");
+        check(p.accepted.get() - accBefore == 3, "v2.1 checks: exactly 3 telemetry frames accepted");
         long anomalies = p.anomalies.total.get();
         System.out.printf("    rejected: CRC %d, GCM %d, header %d, replay %d, rate-limited %d, malformed %d; anomalies raised %d%n",
                 p.crcRejected.get(), p.gcmRejected.get(), p.headerRejected.get(), p.replayRejected.get(), p.rateLimited.get(),

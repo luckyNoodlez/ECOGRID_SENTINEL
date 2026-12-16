@@ -409,6 +409,11 @@ public final class GatewayRuntime implements AutoCloseable {
         pipe.put("meanPayloadBytes", Math.round(100.0 * p.payloadBytes.get() / frames) / 100.0);
         pipe.put("criticalFrames", p.criticalFrames.get());
         pipe.put("entropyAlerts", p.entropyAlerts.get());
+        pipe.put("diagFragments", p.diagFragments.get());
+        pipe.put("diagMessages", p.diagMessages.get());
+        int[] perBook = new int[p.codebookFrames.length];
+        for (int i = 0; i < perBook.length; i++) perBook[i] = (int) Math.min(Integer.MAX_VALUE, p.codebookFrames[i].get());
+        pipe.put("codebookFrames", perBook);
         // RF channel survival = 84 B frames that passed Hamming + CRC-32 / 84 B frames that reached the decoder
         long decoded = p.rxDatagrams.get() - p.rateLimited.get() - p.malformedLength.get();
         pipe.put("frameSurvivalPct", decoded <= 0 ? null : round1(100.0 * (decoded - p.crcRejected.get()) / decoded));
@@ -432,6 +437,7 @@ public final class GatewayRuntime implements AutoCloseable {
         s.put("resilience", res);
         s.put("chaos", chaosView());
         s.put("anomalies", p.anomalies.recent(40));
+        s.put("diagnostics", p.diagnostics.recent(10));
         synchronized (recentCommands) {
             s.put("commands", new ArrayList<>(recentCommands));
         }

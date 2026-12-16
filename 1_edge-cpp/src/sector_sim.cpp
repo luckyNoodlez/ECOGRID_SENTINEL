@@ -347,7 +347,7 @@ private:
 // ---------------------------------------------------------------------------------------------
 struct Stats {
     std::atomic<uint64_t> sent{0}, compressed{0}, critical{0}, bits_flipped{0}, payload_bytes{0};
-    std::atomic<uint64_t> dl_rx{0}, dl_rejected{0}, dl_replay{0}, acks{0}, sis_rejects{0}, flood_sent{0};
+    std::atomic<uint64_t> dl_rx{0}, dl_rejected{0}, dl_replay{0}, acks{0}, sis_rejects{0}, flood_sent{0}, diag_sent{0};
 };
 
 class Daemon {
@@ -359,9 +359,16 @@ public:
     }
 
     void run() {
-        logf("%s", "EcoGrid Sentinel v2.0 RTU daemon: 12 nodes -> " + gw_.to_string() + ", downlink UDP " +
+        logf("%s", "EcoGrid Sentinel v2.1 RTU daemon: 12 nodes -> " + gw_.to_string() + ", downlink UDP " +
              std::to_string(opt_.listen) + ", boot_epoch " + std::to_string(epoch_) + ", " +
              std::to_string(opt_.rate_hz) + " Hz/node, BER " + std::to_string(ber()));
+        {
+            // v2.1 diagnostic channel: a boot report in fragmented 0xDF frames (reassembled by the gateway)
+            net::UdpSocket diag_sock(gw_.family);
+            std::mt19937_64 drng(seed_for(77));
+            send_diag(diag_sock, 0, "RTU v2.1 boot ep " + std::to_string(epoch_) + (kDevMode ? " dev" : " rel") +
+                      " F2 LOTO", drng);
+        }
         std::vector<std::thread> threads;
         for (int i = 0; i < 12; ++i) threads.emplace_back([this, i] { node_loop(i); });
         threads.emplace_back([this] { downlink_loop(); });
@@ -387,10 +394,10 @@ private:
     Plant plant_;
     net::Endpoint gw_;
     Stats st_;
-    HuffmanCodec codec_;
     std::array<std::atomic<uint32_t>, 12> seq_;
     std::atomic<uint64_t> ber_bits_{0};
     std::atomic<int64_t> flood_until_ms_{0};
+    std::atomic<uint32_t> diag_id_{1};
     std::mutex capture_mu_;
     std::vector<Wire84> capture_;   // recent clean frames, replayed by the flood generator
 
@@ -406,9 +413,9 @@ private:
     }
 
     void send_frame(net::UdpSocket& sock, uint8_t node, uint32_t seq, const uint8_t* payload, uint8_t len,
-                    uint8_t flags, std::mt19937_64& rng, bool capture) {
+                    uint8_t flags, std::mt19937_64& rng, bool capture, uint8_t codebook_id = 0) {
         const RtuFrame48 frame = seal_frame(opt_.uplink.data(), node, KEY_ID_UPLINK, epoch_, seq,
-                                            static_cast<uint32_t>(std::time(nullptr)), payload, len, flags);
+                                            static_cast<uint32_t>(std::time(nullptr)), payload, len, flags, codebook_id);
         Wire84 wire = fec_encode_48_to_84(frame);
         if (capture) {
             std::lock_guard<std::mutex> lk(capture_mu_);
@@ -417,6 +424,21 @@ private:
         }
         st_.bits_flipped += inject_rf_channel_noise(wire, ber(), rng);   // AFTER FEC, BEFORE sendto()
         if (sock.send_to(gw_, wire.data(), wire.size())) ++st_.sent;
+    }
+
+    // v2.1: up to 135 bytes of text, split into 0xDF fragments on the node's own authenticated sequence.
+    // There is no ARQ on this channel, so every fragment is sent kDiagRepeats times (time diversity, each copy on a
+    // fresh seq so anti-replay accepts it; the gateway keeps the first copy of each index). At the default 1.5 % BER
+    // a frame survives with p ~ 0.65, so one fragment is lost with p ~ 0.35^4 = 1.5 % and a 4-fragment message
+    // completes ~94 % of the time.
+    static constexpr int kDiagRepeats = 4;
+    void send_diag(net::UdpSocket& sock, uint8_t node, const std::string& text, std::mt19937_64& rng) {
+        const uint8_t id = static_cast<uint8_t>(diag_id_.fetch_add(1));
+        const auto frags = diag_payloads(id, text);
+        for (int r = 0; r < kDiagRepeats; ++r)
+            for (const auto& frag : frags)
+                send_frame(sock, node, seq_[node].fetch_add(1), frag.data(), static_cast<uint8_t>(CIPHER_SLOT), 0, rng, false);
+        ++st_.diag_sent;
     }
 
     void node_loop(int id) {
@@ -436,13 +458,13 @@ private:
             const Fields fields = quantize(sector, t);
             const uint32_t seq = seq_[id].fetch_add(1);
             const bool ref_ok = have_ref && ref_seq == seq - (seq % KEYFRAME_INTERVAL);
-            const Payload p = choose_payload(codec_, fields, seq, ref_ok ? &ref : nullptr);
+            const Payload p = choose_payload_v21(profile_codebook(sector), fields, seq, ref_ok ? &ref : nullptr);
             if (seq % KEYFRAME_INTERVAL == 0) { ref = fields; ref_seq = seq; have_ref = true; }
             uint8_t flags = p.compressed ? FLAG_COMPRESSED : 0;
             if (plant_.is_critical(id, t)) { flags |= FLAG_CRITICAL; ++st_.critical; }
             if (p.compressed) ++st_.compressed;
             st_.payload_bytes += p.len;
-            send_frame(sock, static_cast<uint8_t>(id), seq, p.bytes.data(), p.len, flags, rng, true);
+            send_frame(sock, static_cast<uint8_t>(id), seq, p.bytes.data(), p.len, flags, rng, true, p.codebook_id);
         }
     }
 
@@ -496,6 +518,9 @@ private:
             net::UdpSocket ack_sock(gw_.family);
             send_frame(ack_sock, node, seq_[node].fetch_add(1), ack, sizeof(ack), flags, rng, false);
             ++st_.acks;
+            if (v != SisVerdict::APPROVED)
+                send_diag(ack_sock, node, std::string("Edge SIS ") + sis_verdict_name(v) + " op 0x" + hex8(cmd.opcode) + " on " +
+                          target_name(cmd.target_node) + " (cmd seq " + std::to_string(f.seq) + ")", rng);
         }
     }
 
@@ -608,24 +633,24 @@ int self_test() {
     // Codec round trips under noise
     const Key256 up = self_test_key(true);
     const KeyRing keys{up.data(), nullptr};
-    HuffmanCodec codec;
     std::mt19937_64 rng(42);
     int repaired_frames = 0, ok_frames = 0;
     for (uint32_t seq = 0; seq < 400; ++seq) {
         const Fields ref{6120, 1600, 560, 840, 0};
         Fields f = ref;
         for (auto& v : f) v = static_cast<int16_t>(v + static_cast<int>(rng() % 9) - 4);
-        const Payload p = choose_payload(codec, f, seq, &ref);
-        const RtuFrame48 fr = seal_frame(up.data(), static_cast<uint8_t>(seq % 12), 1, 9, seq, 1797379200u + seq,
-                                         p.bytes.data(), p.len, p.compressed ? FLAG_COMPRESSED : 0);
+        const uint8_t node = static_cast<uint8_t>(seq % 12);
+        const Payload p = choose_payload_v21(profile_codebook(topology::kNodes[node].sector), f, seq, &ref);
+        const RtuFrame48 fr = seal_frame(up.data(), node, 1, 9, seq, 1797379200u + seq,
+                                         p.bytes.data(), p.len, p.compressed ? FLAG_COMPRESSED : 0, p.codebook_id);
         Wire84 w = fec_encode_48_to_84(fr);
-        flip_wire_bit(w, (seq % 96) * 7 + seq % 7);   // exactly one error in one codeword
+        flip_wire_bit(w, codeword_bit(seq % 96, seq % 7));   // exactly one error in one codeword
         const OpenedFrame o = open_wire(keys, w.data());
         if (o.status == OpenStatus::OK && o.corrected_bits == 1) ++repaired_frames;
         Fields back{};
         if (o.status == OpenStatus::OK) {
             if (o.flags & FLAG_COMPRESSED) {
-                const auto d = codec.decode(o.payload.data(), o.payload_len);
+                const auto d = codebook(o.codebook_id).decode(o.payload.data(), o.payload_len);
                 if (d) for (int i = 0; i < NUM_FIELDS; ++i) back[i] = wrap16(ref[i] + (*d)[i]);
             } else {
                 back = fields_from_raw(o.payload.data());
@@ -634,7 +659,47 @@ int self_test() {
         if (back == f) ++ok_frames;
     }
     check(repaired_frames == 400, "400 frames with one bit error each are repaired by Hamming(7,4)");
-    check(ok_frames == 400, "400 frames round-trip quantise -> Huffman -> GCM -> FEC -> decode");
+    check(ok_frames == 400, "400 frames round-trip quantise -> Huffman (v2.1 best-of codebooks) -> GCM -> FEC -> decode");
+
+    // v2.1 interleaver: one RF burst of 2..96 adjacent wire bits per frame is always repaired; 97+ never is
+    int burst_ok = 0, burst_long_rejected = 0;
+    for (uint32_t i = 0; i < 300; ++i) {
+        const uint8_t pl[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        const RtuFrame48 fr = seal_frame(up.data(), static_cast<uint8_t>(i % 12), 1, 9, 5000 + i, 1797380000u + i, pl, 10, 0);
+        Wire84 w = fec_encode_48_to_84(fr);
+        const std::size_t len = 2 + rng() % 95;
+        inject_rf_burst(w, rng() % (WIRE_BYTES * 8 - len + 1), len, rng);
+        const OpenedFrame o = open_wire(keys, w.data());
+        if (o.status == OpenStatus::OK) ++burst_ok;
+        Wire84 w2 = fec_encode_48_to_84(fr);
+        inject_rf_burst(w2, rng() % (WIRE_BYTES * 8 - 97 + 1), 97, rng);
+        if (open_wire(keys, w2.data()).status != OpenStatus::OK) ++burst_long_rejected;
+    }
+    check(burst_ok == 300, "300 frames with one 2..96-bit RF burst each are repaired (96x7 interleaver)");
+    check(burst_long_rejected == 300, "300 frames with a 97-bit burst are rejected by CRC-32 (never mis-accepted)");
+
+    // v2.1 header: codebook nibble + minor version + diagnostic fragments
+    {
+        const Fields ref{7408, 568, 302, 812, 0}, f{7408, 568, 302, 813, 0};
+        const Payload p = choose_payload_v21(profile_codebook(topology::Sector::BATTERY_VAULT), f, 4099, &ref);
+        const RtuFrame48 fr = seal_frame(up.data(), 6, 1, 3, 4099, 1797383299u, p.bytes.data(), p.len, FLAG_COMPRESSED, p.codebook_id);
+        const OpenedFrame o = open_wire(keys, fec_encode_48_to_84(fr).data());
+        check(p.compressed && p.codebook_id == 2 && o.status == OpenStatus::OK && o.codebook_id == 2 && o.key_id == 1 &&
+              o.minor == PROTO_MINOR_V21, "battery delta frame uses trained codebook 2 (key_id[7:4]) and round-trips");
+        const RtuFrame48 bad = seal_frame(up.data(), 6, 1, 3, 4100, 1797383300u, p.bytes.data(), p.len, FLAG_COMPRESSED, 9);
+        check(open_wire(keys, fec_encode_48_to_84(bad).data()).status == OpenStatus::INVALID_HEADER_FIELDS,
+              "unknown codebook id 9 rejected before AES-GCM");
+        const auto frags = diag_payloads(42, "B3 SIS: SoC floor 20% hold");
+        std::string back;
+        bool all_diag = frags.size() == 3;
+        for (std::size_t i = 0; i < frags.size(); ++i) {
+            const RtuFrame48 d = seal_frame(up.data(), 6, 1, 3, 4200 + static_cast<uint32_t>(i), 1797383400u, frags[i].data(), 12, 0);
+            const OpenedFrame od = open_wire(keys, fec_encode_48_to_84(d).data());
+            all_diag = all_diag && is_diag_fragment(od) && (od.payload[1] >> 4) == i;
+            for (std::size_t j = 3; j < 12; ++j) if (od.payload[j]) back.push_back(static_cast<char>(od.payload[j]));
+        }
+        check(all_diag && back == "B3 SIS: SoC floor 20% hold", "26-byte diagnostic message -> 3 authenticated 0xDF fragments -> reassembled");
+    }
 
     uint32_t persisted = 0;
     try {

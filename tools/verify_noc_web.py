@@ -407,7 +407,7 @@ def behaviour(br, base, axe_src, report):
     wait_for(br, "!!window.__egSelfTest", 20)
     st = br.eval("window.__egSelfTest && {f: window.__egSelfTest.result.framePass, t: window.__egSelfTest.result.frameTotal,"
                  " failed: window.__egSelfTest.result.failed, passed: window.__egSelfTest.result.passed, wc: window.__egSelfTest.webcrypto}")
-    check("browser codec passes 10/10 golden frames + NIST", st and st["f"] == 10 and st["t"] == 10 and st["failed"] == 0,
+    check("browser codec passes 15/15 golden frames + NIST", st and st["f"] == 15 and st["t"] == 15 and st["failed"] == 0,
           br.eval("document.getElementById('selftest-summary').textContent"))
     check("pure-JS AES-GCM equals WebCrypto", st and st["wc"] and st["wc"]["equal"], json.dumps(st and st["wc"]))
     br.eval("document.getElementById('expand-all').click()")
