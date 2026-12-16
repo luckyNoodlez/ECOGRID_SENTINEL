@@ -490,13 +490,20 @@ inline bool parse_hex_key(const std::string& hex, Key256& out) {
     return true;
 }
 
+#if defined(ECOGRID_DEV_MODE)
 // DEMO ONLY defaults: the 32 ASCII bytes "EcoGrid-Sentinel-v2-UPLINK-DEMO!" / "...-DNLINK-DEMO!".
-// Override with ECOGRID_UPLINK_KEY_HEX / ECOGRID_DOWNLINK_KEY_HEX (64 hex chars) in any real deployment.
+// Compiled in only when ECOGRID_DEV_MODE is defined (CMake option, ON for the classroom build). A release build
+// (-DECOGRID_DEV_MODE=OFF) contains no key material at all and refuses to start without
+// ECOGRID_UPLINK_KEY_HEX / ECOGRID_DOWNLINK_KEY_HEX.
 inline Key256 demo_key(bool uplink) {
     const char* s = uplink ? "EcoGrid-Sentinel-v2-UPLINK-DEMO!" : "EcoGrid-Sentinel-v2-DNLINK-DEMO!";
     Key256 k{};
     std::memcpy(k.data(), s, 32);
     return k;
 }
+constexpr bool kDevMode = true;
+#else
+constexpr bool kDevMode = false;
+#endif
 
 } // namespace ecogrid

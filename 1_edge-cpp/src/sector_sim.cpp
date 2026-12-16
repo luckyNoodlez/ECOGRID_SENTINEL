@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "crypto_huffman.hpp"
+#include "downlink_guard.hpp"
 #include "net_socket.hpp"
 #include "rtu_frame.hpp"
 #include "topology_generated.hpp"
@@ -67,9 +68,24 @@ struct Options {
     uint64_t seed = 0;
     bool quiet = false;
     bool self_test = false;
-    Key256 uplink = demo_key(true);
-    Key256 downlink = demo_key(false);
+    Key256 uplink{};
+    Key256 downlink{};
+    bool production = false;
 };
+
+// Key used only by --self-test: the demo key in a dev build, fresh random bytes in a release build (which carries
+// no key material in its image at all).
+Key256 self_test_key(bool uplink) {
+#if defined(ECOGRID_DEV_MODE)
+    return demo_key(uplink);
+#else
+    (void)uplink;
+    std::random_device rd;
+    Key256 k{};
+    for (auto& b : k) b = static_cast<uint8_t>(rd());
+    return k;
+#endif
+}
 
 const char* env(const char* name) {
     const char* v = std::getenv(name);
@@ -85,8 +101,14 @@ Options parse_options(int argc, char** argv) {
     if (auto v = env("RF_NOISE_BER")) o.ber = std::atof(v);
     if (auto v = env("RTU_STATE_DIR")) o.state_dir = v;
     if (auto v = env("RTU_SIM_HOUR")) o.sim_hour = std::atof(v);
-    if (auto v = env("ECOGRID_UPLINK_KEY_HEX")) { if (!parse_hex_key(v, o.uplink)) throw std::runtime_error("bad ECOGRID_UPLINK_KEY_HEX"); }
-    if (auto v = env("ECOGRID_DOWNLINK_KEY_HEX")) { if (!parse_hex_key(v, o.downlink)) throw std::runtime_error("bad ECOGRID_DOWNLINK_KEY_HEX"); }
+    if (auto v = env("ECOGRID_MODE")) {
+        const std::string m = v;
+        if (m == "production" || m == "prod") o.production = true;
+        else if (m != "lab") throw std::runtime_error("ECOGRID_MODE must be 'lab' or 'production'");
+    }
+    bool have_up = false, have_down = false;
+    if (auto v = env("ECOGRID_UPLINK_KEY_HEX")) { if (!parse_hex_key(v, o.uplink)) throw std::runtime_error("bad ECOGRID_UPLINK_KEY_HEX"); have_up = true; }
+    if (auto v = env("ECOGRID_DOWNLINK_KEY_HEX")) { if (!parse_hex_key(v, o.downlink)) throw std::runtime_error("bad ECOGRID_DOWNLINK_KEY_HEX"); have_down = true; }
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -109,6 +131,24 @@ Options parse_options(int argc, char** argv) {
                         "           [--duration SEC] [--state-dir DIR] [--sim-hour H] [--seed N] [--quiet] [--self-test]\n");
             std::exit(0);
         } else throw std::runtime_error("unknown option " + a);
+    }
+    if (!o.self_test) {
+        // v2.1 key policy: production (or any release build) never falls back to embedded keys
+        if (o.production || !kDevMode) {
+            if (!have_up || !have_down)
+                throw std::runtime_error(std::string(o.production ? "production mode" : "release build (ECOGRID_DEV_MODE off)") +
+                                         ": ECOGRID_UPLINK_KEY_HEX and ECOGRID_DOWNLINK_KEY_HEX are required");
+            if (o.uplink == o.downlink) throw std::runtime_error("uplink and downlink keys must differ");
+#if defined(ECOGRID_DEV_MODE)
+            if (o.uplink == demo_key(true) || o.downlink == demo_key(false) || o.uplink == demo_key(false) ||
+                o.downlink == demo_key(true))
+                throw std::runtime_error("production mode: a published demo key was configured");
+#endif
+        }
+#if defined(ECOGRID_DEV_MODE)
+        if (!have_up) o.uplink = demo_key(true);
+        if (!have_down) o.downlink = demo_key(false);
+#endif
     }
     o.rate_hz = std::clamp(o.rate_hz, 0.2, 50.0);
     o.ber = std::clamp(o.ber, 0.0, 0.05);
@@ -303,34 +343,6 @@ private:
 };
 
 // ---------------------------------------------------------------------------------------------
-// Downlink anti-replay (64-slot bitmap per gateway boot epoch)
-// ---------------------------------------------------------------------------------------------
-class ReplayWindow {
-public:
-    bool accept(uint16_t epoch, uint32_t seq) {
-        if (has_ && epoch < epoch_) return false;
-        if (!has_ || epoch > epoch_) { has_ = true; epoch_ = epoch; highest_ = seq; bitmap_ = 1; return true; }
-        if (seq > highest_) {
-            const uint32_t shift = seq - highest_;
-            bitmap_ = shift >= 64 ? 1ull : ((bitmap_ << shift) | 1ull);
-            highest_ = seq;
-            return true;
-        }
-        const uint32_t diff = highest_ - seq;
-        if (diff >= 64) return false;
-        const uint64_t mask = 1ull << diff;
-        if (bitmap_ & mask) return false;
-        bitmap_ |= mask;
-        return true;
-    }
-private:
-    bool has_ = false;
-    uint16_t epoch_ = 0;
-    uint32_t highest_ = 0;
-    uint64_t bitmap_ = 0;
-};
-
-// ---------------------------------------------------------------------------------------------
 // Daemon
 // ---------------------------------------------------------------------------------------------
 struct Stats {
@@ -444,7 +456,11 @@ private:
         }
         sock.set_recv_timeout_ms(200);
         std::mt19937_64 rng(seed_for(99));
-        ReplayWindow window;
+        // v2.1: the replay high-water mark survives RTU reboots (rtu_state/downlink_window.dat, fsync'd)
+        PersistentReplayWindow window(opt_.state_dir);
+        if (window.restored())
+            logf("%s", "downlink replay window restored: gateway epoch " + std::to_string(window.epoch()) +
+                       ", highest seq " + std::to_string(window.highest()));
         const KeyRing keys{nullptr, opt_.downlink.data()};   // downlink accepts key 2 ONLY
         uint8_t buf[512];
         while (!g_stop) {
@@ -452,17 +468,17 @@ private:
             const int n = sock.recv_from(buf, sizeof(buf), from);
             if (n <= 0) continue;
             ++st_.dl_rx;
-            if (n != static_cast<int>(WIRE_BYTES)) { ++st_.dl_rejected; continue; }
-            const OpenedFrame f = open_wire(keys, buf);
-            if (f.status != OpenStatus::OK || !(f.flags & FLAG_CMD_FRAME) || f.key_id != KEY_ID_DOWNLINK ||
-                f.payload_len != DownlinkCommand::WIRE_LEN) {
+            OpenedFrame f;
+            const DownlinkVerdict dv = classify_downlink(keys, buf, static_cast<std::size_t>(n), window, &f);
+            if (dv == DownlinkVerdict::BAD_FRAME) {
                 ++st_.dl_rejected;
                 logf("%s", std::string("downlink frame rejected: ") + open_status_name(f.status));
                 continue;
             }
-            if (!window.accept(f.boot_epoch, f.seq)) {
+            if (dv == DownlinkVerdict::REPLAY) {
                 ++st_.dl_replay;
-                logf("%s", "downlink replay rejected (seq " + std::to_string(f.seq) + ")");
+                logf("%s", "downlink replay rejected (gateway epoch " + std::to_string(f.boot_epoch) + ", seq " +
+                           std::to_string(f.seq) + ")");
                 continue;
             }
             const DownlinkCommand cmd = DownlinkCommand::parse(f.payload.data());
@@ -590,7 +606,7 @@ int self_test() {
     check(evaluate_edge_sis(chaos, 30.0) == SisVerdict::REJECT_UNAUTHORIZED_ROLE, "chaos controls require ADMIN");
 
     // Codec round trips under noise
-    const Key256 up = demo_key(true);
+    const Key256 up = self_test_key(true);
     const KeyRing keys{up.data(), nullptr};
     HuffmanCodec codec;
     std::mt19937_64 rng(42);
@@ -629,6 +645,55 @@ int self_test() {
         fs::remove_all(dir);
     } catch (...) {}
     check(persisted == 1, "boot_epoch persists and increments across restarts");
+
+    // v2.1 durable downlink anti-replay (key_id 2): replays must stay rejected across an RTU reboot
+    try {
+        const std::string dir = (fs::temp_directory_path() / "ecogrid_dlwin_selftest").string();
+        fs::remove_all(dir);
+        const Key256 dn = self_test_key(false);
+        const KeyRing dkeys{nullptr, dn.data()};
+        auto cmd_wire = [&](uint16_t gw_epoch, uint32_t seq, const uint8_t* key) {
+            uint8_t body[DownlinkCommand::WIRE_LEN];
+            DownlinkCommand{OP_CHAOS_DUST, TARGET_DAEMON, 0, ROLE_ADMIN}.serialize(body);
+            const RtuFrame48 fr = seal_frame(key, 0, KEY_ID_DOWNLINK, gw_epoch, seq, 1797379200u + seq, body,
+                                             DownlinkCommand::WIRE_LEN, FLAG_CMD_FRAME);
+            return fec_encode_48_to_84(fr);
+        };
+        DownlinkVerdict v1, v2, v3, v4, v5, v6, v7, v8;
+        {
+            PersistentReplayWindow w(dir);
+            const Wire84 a = cmd_wire(7, 100, dn.data());
+            v1 = classify_downlink(dkeys, a.data(), a.size(), w);
+            v2 = classify_downlink(dkeys, a.data(), a.size(), w);                 // exact replay
+            const Wire84 late = cmd_wire(7, 98, dn.data());
+            v3 = classify_downlink(dkeys, late.data(), late.size(), w);           // late, unseen, in window
+            const Key256 up = self_test_key(true);
+            const Wire84 forged = cmd_wire(7, 5000, up.data());                  // wrong key: must not advance
+            v4 = classify_downlink(dkeys, forged.data(), forged.size(), w);
+        }
+        {
+            PersistentReplayWindow w(dir);                                         // simulated RTU reboot
+            const Wire84 a = cmd_wire(7, 100, dn.data());
+            v5 = classify_downlink(dkeys, a.data(), a.size(), w);                 // replay after reboot
+            const Wire84 old_epoch = cmd_wire(6, 9999, dn.data());
+            v6 = classify_downlink(dkeys, old_epoch.data(), old_epoch.size(), w); // older gateway epoch
+            const Wire84 next = cmd_wire(7, 101, dn.data());
+            v7 = classify_downlink(dkeys, next.data(), next.size(), w);           // fresh command
+            const Wire84 newer = cmd_wire(8, 0, dn.data());
+            v8 = classify_downlink(dkeys, newer.data(), newer.size(), w);         // gateway restarted
+        }
+        check(v1 == DownlinkVerdict::ACCEPT, "downlink: fresh key-2 command accepted");
+        check(v2 == DownlinkVerdict::REPLAY, "downlink: exact replay rejected");
+        check(v3 == DownlinkVerdict::ACCEPT, "downlink: late but unseen seq inside the 64-slot window accepted");
+        check(v4 == DownlinkVerdict::BAD_FRAME, "downlink: frame sealed with the uplink key rejected before the window");
+        check(v5 == DownlinkVerdict::REPLAY, "downlink: replay still rejected after an RTU reboot (persisted window)");
+        check(v6 == DownlinkVerdict::REPLAY, "downlink: command from an older gateway boot epoch rejected");
+        check(v7 == DownlinkVerdict::ACCEPT, "downlink: next seq accepted after reboot");
+        check(v8 == DownlinkVerdict::ACCEPT, "downlink: new gateway boot epoch accepted, window restarts");
+        fs::remove_all(dir);
+    } catch (const std::exception& e) {
+        check(false, std::string("downlink replay self-test threw: ") + e.what());
+    }
 
     std::printf("%s (%d failure%s)\n", failures == 0 ? "SELF-TEST PASS" : "SELF-TEST FAIL", failures, failures == 1 ? "" : "s");
     return failures == 0 ? 0 : 1;

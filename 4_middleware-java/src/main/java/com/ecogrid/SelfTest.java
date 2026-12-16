@@ -87,6 +87,7 @@ final class SelfTest {
             t.resilience(topo, tmp, fx);
             t.reservations(topo);
             t.http(topo, tmp, repoRoot);
+            t.production(topo, tmp);
         } catch (Exception e) {
             t.fail++;
             System.out.println("  ABORTED: " + e);
@@ -653,6 +654,151 @@ final class SelfTest {
             rt.close();
             rtu.close();
         }
+        endSection(name);
+    }
+
+    // ====================================================================================== 8. production policy
+    /**
+     * v2.1: ECOGRID_MODE=production fails fast without secrets, rejects demo/equal/short secrets, serves the NOC API
+     * over PKCS#12 TLS only, and enforces X-EcoGrid-Token on every POST. Also proves the per-thread Cipher pool.
+     */
+    private void production(Topology topo, Path tmp) throws Exception {
+        String name = "production policy + PKCS#12 TLS + API token";
+        section(name);
+        java.util.function.Function<Map<String, String>, String> probe = env -> {
+            try {
+                com.ecogrid.config.SecurityPolicy.fromEnv(env);
+                return "OK";
+            } catch (com.ecogrid.config.SecurityPolicy.ConfigException e) {
+                return String.join(" | ", e.problems());
+            }
+        };
+        String up = "8f1c2a7e44d90b3e5a6f718293a4b5c6d7e8f90112233445566778899aabbccd";
+        String dn = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809";
+        String token = "noc-" + java.util.UUID.randomUUID();
+        com.ecogrid.config.SecurityPolicy lab = com.ecogrid.config.SecurityPolicy.fromEnv(Map.of());
+        check(!lab.production() && lab.demoKeys() && !lab.tokenRequired(), "lab mode (default): demo keys, no token, plain HTTP");
+        String empty = probe.apply(Map.of("ECOGRID_MODE", "production"));
+        check(empty.contains("ECOGRID_API_TOKEN is required") && empty.contains("ECOGRID_UPLINK_KEY_HEX is required")
+                && empty.contains("ECOGRID_DOWNLINK_KEY_HEX is required") && empty.contains("ECOGRID_TLS_KEYSTORE"),
+                "production without secrets: all 4 problems reported at once");
+        String demoHex = java.util.HexFormat.of().formatHex(WireCodec.demoKey(true));
+        check(probe.apply(Map.of("ECOGRID_MODE", "production", "ECOGRID_UPLINK_KEY_HEX", demoHex)).contains("published demo key"),
+                "production rejects the published demo key");
+        check(probe.apply(Map.of("ECOGRID_MODE", "production", "ECOGRID_UPLINK_KEY_HEX", up, "ECOGRID_DOWNLINK_KEY_HEX", up))
+                .contains("must differ"), "production rejects uplink key == downlink key");
+        check(probe.apply(Map.of("ECOGRID_MODE", "production", "ECOGRID_API_TOKEN", "short")).contains("at least 24"),
+                "production rejects a short API token");
+        check(probe.apply(Map.of("ECOGRID_MODE", "production", "ECOGRID_UPLINK_KEY_HEX", "00".repeat(32))).contains("not random"),
+                "production rejects an all-zero key");
+        check(probe.apply(Map.of("ECOGRID_UPLINK_KEY_HEX", "xyz")).contains("64 hex digits"), "malformed key fatal even in lab mode");
+        check(probe.apply(Map.of("ECOGRID_MODE", "staging")).contains("must be 'lab' or 'production'"), "unknown ECOGRID_MODE rejected");
+
+        // GatewayMain itself exits 78 (EX_CONFIG) before opening any socket
+        ProcessBuilder pb = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-cp",
+                System.getProperty("java.class.path"), "com.ecogrid.GatewayMain", "--udp-port", "0", "--http-port", "0");
+        pb.environment().keySet().removeIf(k -> k.startsWith("ECOGRID_"));
+        pb.environment().put("ECOGRID_MODE", "production");
+        pb.environment().put("ECOGRID_STATE_DIR", tmp.resolve("gw-prod-fail").toString());
+        pb.redirectErrorStream(true);
+        Process proc = pb.start();
+        String out = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        boolean exited = proc.waitFor(30, java.util.concurrent.TimeUnit.SECONDS);
+        check(exited && proc.exitValue() == com.ecogrid.config.SecurityPolicy.EXIT_CONFIG && out.contains("FATAL"),
+                "GatewayMain in production without secrets exits 78 (EX_CONFIG)");
+        if (!exited) proc.destroyForcibly();
+
+        // PKCS#12 keystore with a localhost certificate, made with the JDK's keytool
+        Path ks = tmp.resolve("noc-tls.p12");
+        String pw = "pw-" + java.util.UUID.randomUUID();
+        Process kt = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "keytool").toString(), "-genkeypair",
+                "-alias", "noc", "-keyalg", "EC", "-groupname", "secp256r1", "-validity", "2", "-storetype", "PKCS12",
+                "-keystore", ks.toString(), "-storepass", pw, "-dname", "CN=localhost,O=EcoGrid Sentinel Lab",
+                "-ext", "SAN=dns:localhost,ip:127.0.0.1").redirectErrorStream(true).start();
+        kt.getInputStream().readAllBytes();
+        check(kt.waitFor(60, java.util.concurrent.TimeUnit.SECONDS) && kt.exitValue() == 0 && Files.size(ks) > 0, "keytool made a PKCS#12 keystore");
+
+        Map<String, String> prodEnv = Map.of("ECOGRID_MODE", "production", "ECOGRID_API_TOKEN", token, "ECOGRID_UPLINK_KEY_HEX", up,
+                "ECOGRID_DOWNLINK_KEY_HEX", dn, "ECOGRID_TLS_KEYSTORE", ks.toString(), "ECOGRID_TLS_PASSWORD", pw);
+        com.ecogrid.config.SecurityPolicy pol = com.ecogrid.config.SecurityPolicy.fromEnv(prodEnv);
+        check(pol.production() && !pol.demoKeys() && pol.tokenRequired(), "production policy accepted with all secrets");
+
+        java.security.KeyStore trust = java.security.KeyStore.getInstance("PKCS12");
+        try (java.io.InputStream in = Files.newInputStream(ks)) {
+            trust.load(in, pw.toCharArray());
+        }
+        javax.net.ssl.TrustManagerFactory tmf = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(trust);
+        javax.net.ssl.SSLContext clientCtx = javax.net.ssl.SSLContext.getInstance("TLS");
+        clientCtx.init(null, tmf.getTrustManagers(), null);
+        HttpClient tls = HttpClient.newBuilder().sslContext(clientCtx).connectTimeout(Duration.ofSeconds(3)).build();
+
+        WireCodec.KeyRing keys = pol.keyRing();
+        GatewayRuntime rt = new GatewayRuntime(new GatewayRuntime.Config(0, "127.0.0.1", 9, tmp.resolve("gw-prod"), false),
+                topo, keys, new InMemoryRepository(topo));
+        rt.start();
+        NocHttpBridge http = new NocHttpBridge(rt, 0, null, pol);
+        http.start();
+        String base = "https://localhost:" + http.port();
+        try {
+            HttpResponse<String> h = get(tls, base + "/api/health");
+            check(http.tls() && h.statusCode() == 200 && h.body().contains("\"tls\":true") && h.body().contains("\"mode\":\"production\""),
+                    "HTTPS /api/health over PKCS#12 TLS (" + h.version() + ")");
+            String chaos = "{\"type\":\"dust\",\"enabled\":false}";
+            HttpResponse<String> r = tls.send(HttpRequest.newBuilder(URI.create(base + "/api/chaos")).timeout(Duration.ofSeconds(5))
+                    .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(chaos)).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            check(r.statusCode() == 401, "POST without X-EcoGrid-Token -> 401");
+            r = tls.send(HttpRequest.newBuilder(URI.create(base + "/api/chaos")).timeout(Duration.ofSeconds(5)).header("X-EcoGrid-Token", token + "x")
+                    .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(chaos)).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            check(r.statusCode() == 401, "POST with a wrong X-EcoGrid-Token -> 401");
+            r = tls.send(HttpRequest.newBuilder(URI.create(base + "/api/reserve")).timeout(Duration.ofSeconds(5)).header("X-EcoGrid-Token", token)
+                    .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString("{\"node\":\"S2\",\"requester_id\":\"UOB-2024-12345\","
+                            + "\"email\":\"lab.user@uobabylon.edu.iq\",\"start_date\":\"" + LocalDate.now().plusDays(3) + "\",\"duration\":1,"
+                            + "\"threshold\":60,\"priority\":\"normal\",\"channels\":[\"dashboard\"]}")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            check(r.statusCode() == 201, "POST with the right X-EcoGrid-Token -> accepted (" + r.statusCode() + ")");
+            boolean plainRefused;
+            try {
+                HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create("http://localhost:" + http.port() + "/api/health"))
+                        .timeout(Duration.ofSeconds(3)).build(), HttpResponse.BodyHandlers.ofString());
+                plainRefused = false;
+            } catch (IOException e) {
+                plainRefused = true;
+            }
+            check(plainRefused, "plain HTTP to the TLS port is refused");
+            boolean untrusted;
+            try {
+                HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(base + "/api/health")).timeout(Duration.ofSeconds(3)).build(),
+                        HttpResponse.BodyHandlers.ofString());
+                untrusted = false;
+            } catch (IOException e) {
+                untrusted = true;
+            }
+            check(untrusted, "client without the CA rejects the certificate (no silent downgrade)");
+        } finally {
+            http.close();
+            rt.close();
+        }
+
+        // per-thread Cipher pool: the same instances serve every frame, and the hot path allocates little
+        javax.crypto.Cipher enc0 = WireCodec.threadEncryptor(), dec0 = WireCodec.threadDecryptor();
+        com.sun.management.ThreadMXBean mx = (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+        byte[] payload = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        for (int i = 0; i < 2000; i++) WireCodec.openWire(keys, WireCodec.fecEncode(WireCodec.sealFrame(keys.uplink(), i % 12, 1, 3, i, 1797379200L + i, payload, 10, 0)));
+        long before = mx.getCurrentThreadAllocatedBytes();
+        int ok = 0;
+        final int n = 20_000;
+        for (int i = 0; i < n; i++) {
+            byte[] w = WireCodec.fecEncode(WireCodec.sealFrame(keys.uplink(), i % 12, 1, 4, i, 1797379200L + i, payload, 10, 0));
+            if (WireCodec.openWire(keys, w).status == WireCodec.Status.OK) ok++;
+        }
+        long perFrame = (mx.getCurrentThreadAllocatedBytes() - before) / n;
+        check(ok == n && WireCodec.threadEncryptor() == enc0 && WireCodec.threadDecryptor() == dec0,
+                "20,000 seal+open round trips reuse one encrypt and one decrypt Cipher per thread");
+        System.out.println("    seal+FEC+open: " + perFrame + " bytes allocated per frame (no Cipher/provider/key-schedule churn)");
+        check(perFrame < 8192, "per-frame allocation bounded (" + perFrame + " B < 8 KiB)");
         endSection(name);
     }
 

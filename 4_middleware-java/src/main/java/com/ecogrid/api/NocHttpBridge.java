@@ -68,31 +68,42 @@ public final class NocHttpBridge implements AutoCloseable {
     });
     private final AtomicInteger sseClients = new AtomicInteger();
     private final Set<String> origins;
-    private final String apiToken;
+    private final com.ecogrid.config.SecurityPolicy policy;
     private volatile boolean running = true;
 
     public NocHttpBridge(GatewayRuntime rt, int port, Path webRoot) throws Exception {
+        this(rt, port, webRoot, com.ecogrid.config.SecurityPolicy.fromEnv());
+    }
+
+    /** v2.1: token, TLS and mode come from one validated {@link com.ecogrid.config.SecurityPolicy}. */
+    public NocHttpBridge(GatewayRuntime rt, int port, Path webRoot, com.ecogrid.config.SecurityPolicy policy) throws Exception {
         this.rt = rt;
         this.webRoot = webRoot == null ? null : webRoot.toAbsolutePath().normalize();
+        this.policy = policy;
         String extra = System.getenv("ECOGRID_CORS_ORIGINS");
         java.util.HashSet<String> o = new java.util.HashSet<>(DEFAULT_ORIGINS);
         if (extra != null) for (String s : extra.split(",")) if (!s.isBlank()) o.add(s.trim());
         this.origins = o;
-        String tok = System.getenv("ECOGRID_API_TOKEN");
-        this.apiToken = tok == null || tok.isBlank() ? null : tok;
-        String ks = System.getenv("ECOGRID_TLS_KEYSTORE");
-        if (ks != null && !ks.isBlank()) {
-            char[] pw = String.valueOf(System.getenv("ECOGRID_TLS_PASSWORD")).toCharArray();
+        Path ks = policy.tlsKeystore();
+        if (ks != null) {
+            char[] pw = policy.tlsPassword();
             KeyStore store = KeyStore.getInstance("PKCS12");
-            try (InputStream in = Files.newInputStream(Path.of(ks))) {
+            try (InputStream in = Files.newInputStream(ks)) {
                 store.load(in, pw);
             }
             KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
             kmf.init(store, pw);
-            SSLContext ctx = SSLContext.getInstance("TLS");
+            SSLContext ctx = SSLContext.getInstance("TLSv1.3");
             ctx.init(kmf.getKeyManagers(), null, null);
             HttpsServer s = HttpsServer.create(new InetSocketAddress(port), 64);
-            s.setHttpsConfigurator(new HttpsConfigurator(ctx));
+            s.setHttpsConfigurator(new HttpsConfigurator(ctx) {
+                @Override
+                public void configure(com.sun.net.httpserver.HttpsParameters params) {
+                    javax.net.ssl.SSLParameters p = ctx.getDefaultSSLParameters();
+                    p.setProtocols(new String[] {"TLSv1.3", "TLSv1.2"});
+                    params.setSSLParameters(p);
+                }
+            });
             server = s;
         } else {
             server = HttpServer.create(new InetSocketAddress(port), 64);
@@ -132,7 +143,7 @@ public final class NocHttpBridge implements AutoCloseable {
                     ex.sendResponseHeaders(204, -1);
                     return;
                 }
-                if ("POST".equals(method) && apiToken != null && !apiToken.equals(ex.getRequestHeaders().getFirst("X-EcoGrid-Token"))) {
+                if ("POST".equals(method) && !policy.tokenAccepted(ex.getRequestHeaders().getFirst("X-EcoGrid-Token"))) {
                     json(ex, 401, MiniJson.obj("ok", false, "error", "missing or wrong X-EcoGrid-Token"));
                     return;
                 }
@@ -179,7 +190,7 @@ public final class NocHttpBridge implements AutoCloseable {
             case "GET /api/health":
                 json(ex, 200, MiniJson.obj("status", "UP", "gatewayEpoch", rt.gatewayEpoch(), "dbMode", rt.repository().mode(),
                         "circuitBreaker", rt.resilience().breaker().state().name(), "walPending", rt.resilience().wal().pending(),
-                        "tls", tls()));
+                        "tls", tls(), "mode", policy.mode(), "tokenRequired", policy.tokenRequired()));
                 return;
             case "GET /api/state":
                 json(ex, 200, rt.state());

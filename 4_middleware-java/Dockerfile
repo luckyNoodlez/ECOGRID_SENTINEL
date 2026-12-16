@@ -16,7 +16,8 @@ RUN mvn -q -B -f 4_middleware-java/pom.xml verify
 
 # ---------------------------------------------------------------- runtime stage
 FROM eclipse-temurin:17-jre-alpine
-RUN addgroup -S ecogrid && adduser -S -G ecogrid -h /opt/ecogrid ecogrid \
+RUN apk add --no-cache wget \
+ && addgroup -S ecogrid && adduser -S -G ecogrid -h /opt/ecogrid ecogrid \
  && mkdir -p /var/lib/ecogrid/gateway && chown -R ecogrid:ecogrid /var/lib/ecogrid
 WORKDIR /opt/ecogrid
 COPY --from=build /src/4_middleware-java/target/ecogrid-gateway.jar gateway/ecogrid-gateway.jar
@@ -36,6 +37,8 @@ ENV ECOGRID_HOME=/opt/ecogrid \
 USER ecogrid
 VOLUME ["/var/lib/ecogrid/gateway"]
 EXPOSE 5001/udp 8443/tcp
+# plain HTTP in lab mode, HTTPS (self-signed lab CA) when ECOGRID_TLS_KEYSTORE is set
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=5 \
-  CMD wget -q -O /dev/null http://127.0.0.1:8443/api/health || exit 1
+  CMD if [ -n "$ECOGRID_TLS_KEYSTORE" ]; then wget -q --no-check-certificate -O /dev/null https://127.0.0.1:8443/api/health; \
+      else wget -q -O /dev/null http://127.0.0.1:8443/api/health; fi || exit 1
 ENTRYPOINT ["java", "-jar", "/opt/ecogrid/gateway/ecogrid-gateway.jar"]

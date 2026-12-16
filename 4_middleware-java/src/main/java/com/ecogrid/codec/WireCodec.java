@@ -121,13 +121,37 @@ public final class WireCodec {
     }
 
     // ============================================================================== AES-256-GCM
-    private static final ThreadLocal<Cipher> GCM = ThreadLocal.withInitial(() -> {
+    // v2.1 side-channel / GC hygiene: one decrypt Cipher and one encrypt Cipher per worker thread, plus a per-thread
+    // SecretKeySpec cache keyed on the (immutable) key array, so the hot path allocates no Cipher, no provider
+    // lookup and no key schedule per frame. The JCE AES-GCM implementation is table-free on AES-NI hardware.
+    private static final ThreadLocal<Cipher> GCM_DEC = ThreadLocal.withInitial(WireCodec::newGcm);
+    private static final ThreadLocal<Cipher> GCM_ENC = ThreadLocal.withInitial(WireCodec::newGcm);
+    private static final ThreadLocal<Object[]> KEY_CACHE = ThreadLocal.withInitial(() -> new Object[4]);
+
+    private static Cipher newGcm() {
         try {
             return Cipher.getInstance("AES/GCM/NoPadding");
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("AES/GCM not available", e);
         }
-    });
+    }
+
+    /** Two-entry (uplink + downlink) per-thread cache of key specs, by array identity. */
+    private static SecretKeySpec spec(byte[] key) {
+        Object[] c = KEY_CACHE.get();
+        if (c[0] == key) return (SecretKeySpec) c[1];
+        if (c[2] == key) return (SecretKeySpec) c[3];
+        SecretKeySpec s = new SecretKeySpec(key, "AES");
+        c[2] = c[0];
+        c[3] = c[1];
+        c[0] = key;
+        c[1] = s;
+        return s;
+    }
+
+    /** Test hook: the per-thread cipher instances, to prove they are reused across frames. */
+    public static Cipher threadEncryptor() { return GCM_ENC.get(); }
+    public static Cipher threadDecryptor() { return GCM_DEC.get(); }
 
     public static byte[] buildIv(int nodeId, int keyId, int bootEpoch, long seq, long unixTs) {
         byte[] iv = new byte[12];
@@ -140,15 +164,21 @@ public final class WireCodec {
     }
 
     /**
-     * Returns ciphertext || 16-byte tag. A fresh Cipher per seal: the JCE refuses to re-arm a cached GCM encryptor
-     * with the IV it just used, which would break the deterministic golden-vector re-seal (same key, IV and
-     * plaintext give the same bytes, so nothing leaks). IV uniqueness across different plaintexts is guaranteed by
-     * construction instead: node || key || boot_epoch (persisted) || seq || ts never repeats for one key.
+     * Returns ciphertext || 16-byte tag. Uses the thread's pooled encryptor. The JCE refuses to re-arm a GCM encryptor
+     * with the key+IV it used last (a nonce-reuse guard); that only happens when a golden vector is deliberately
+     * re-sealed (same key, IV and plaintext give the same bytes, so nothing leaks), and then a one-off Cipher is used.
+     * IV uniqueness in operation is guaranteed by construction: node || key || boot_epoch (persisted) || seq || ts.
      */
     public static byte[] gcmEncrypt(byte[] key, byte[] iv, byte[] aad, int aadLen, byte[] pt, int ptLen) {
+        GCMParameterSpec ivSpec = new GCMParameterSpec(128, iv);
+        Cipher c = GCM_ENC.get();
         try {
-            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-            c.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
+            try {
+                c.init(Cipher.ENCRYPT_MODE, spec(key), ivSpec);
+            } catch (java.security.InvalidAlgorithmParameterException reuse) {
+                c = newGcm();
+                c.init(Cipher.ENCRYPT_MODE, spec(key), ivSpec);
+            }
             c.updateAAD(aad, 0, aadLen);
             return c.doFinal(pt, 0, ptLen);
         } catch (GeneralSecurityException e) {
@@ -159,8 +189,8 @@ public final class WireCodec {
     /** Returns the plaintext or null when the tag does not verify. */
     public static byte[] gcmDecrypt(byte[] key, byte[] iv, byte[] aad, int aadLen, byte[] ctAndTag, int off, int len) {
         try {
-            Cipher c = GCM.get();
-            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
+            Cipher c = GCM_DEC.get();
+            c.init(Cipher.DECRYPT_MODE, spec(key), new GCMParameterSpec(128, iv));
             c.updateAAD(aad, 0, aadLen);
             return c.doFinal(ctAndTag, off, len);
         } catch (AEADBadTagException e) {
@@ -368,7 +398,12 @@ public final class WireCodec {
     /** Key from a 64-hex-digit environment variable, else the documented demo key. */
     public static byte[] keyFromEnv(String var, boolean uplink) {
         String v = System.getenv(var);
-        if (v == null || v.isBlank()) return demoKey(uplink);
+        if (v == null || v.isBlank()) {
+            String mode = System.getenv("ECOGRID_MODE");
+            if (mode != null && mode.trim().toLowerCase(java.util.Locale.ROOT).startsWith("prod"))
+                throw new IllegalStateException(var + " is required in production mode (demo keys disabled)");
+            return demoKey(uplink);
+        }
         if (!v.matches("[0-9a-fA-F]{64}")) throw new IllegalArgumentException(var + " must be 64 hex digits");
         byte[] k = new byte[32];
         for (int i = 0; i < 32; i++) k[i] = (byte) Integer.parseInt(v.substring(2 * i, 2 * i + 2), 16);

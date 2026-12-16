@@ -89,7 +89,13 @@ public final class GatewayRuntime implements AutoCloseable {
         e = (e + 1) & 0xFFFF;
         if (e == 0) e = 1;
         Path tmp = dir.resolve("gateway_epoch.tmp");
-        Files.writeString(tmp, Integer.toString(e), StandardCharsets.US_ASCII);
+        // v2.1: fsync before the atomic rename, so a power cut can never roll the epoch back and reopen a
+        // downlink replay window on the RTU (which rejects every command from an older gateway epoch).
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(tmp, java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) {
+            ch.write(java.nio.ByteBuffer.wrap(Integer.toString(e).getBytes(StandardCharsets.US_ASCII)));
+            ch.force(true);
+        }
         Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         return e;
     }
