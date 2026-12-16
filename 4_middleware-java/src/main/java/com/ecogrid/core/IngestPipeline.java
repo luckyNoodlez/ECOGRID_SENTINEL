@@ -26,7 +26,8 @@ import java.util.function.BiConsumer;
  *   <li>RESILIENCE - hand-off to the ring buffer / WAL / circuit breaker (never blocks on the DB)</li>
  * </ol>
  * ACK frames (CMD_FRAME flag, payload starting 0xAC) are authenticated like telemetry and then routed to the
- * command bus instead of the database.
+ * command bus instead of the database. v2.1 diagnostic fragments (minor 2, payload starting 0xDF) are authenticated
+ * the same way and reassembled per (node, boot_epoch, diag_id) into text messages for the NOC.
  */
 public final class IngestPipeline {
 
@@ -35,6 +36,10 @@ public final class IngestPipeline {
     public final AtomicLong rxBytes = new AtomicLong();
     public final AtomicLong malformedLength = new AtomicLong();
     public final AtomicLong rateLimited = new AtomicLong();
+    public final AtomicLong rateLimitedEndpoint = new AtomicLong();
+    public final AtomicLong rateLimitedSourceIp = new AtomicLong();
+    public final AtomicLong rateLimitedGlobal = new AtomicLong();
+    public final AtomicLong nodeRateLimited = new AtomicLong();
     public final AtomicLong fecFramesRepaired = new AtomicLong();
     public final AtomicLong fecBitsRepaired = new AtomicLong();
     public final AtomicLong crcRejected = new AtomicLong();
@@ -48,8 +53,77 @@ public final class IngestPipeline {
     public final AtomicLong acks = new AtomicLong();
     public final AtomicLong payloadBytes = new AtomicLong();
     public final AtomicLong entropyAlerts = new AtomicLong();
+    public final AtomicLong diagFragments = new AtomicLong();
+    public final AtomicLong diagMessages = new AtomicLong();
+    public final AtomicLong[] codebookFrames = new AtomicLong[WireCodec.numCodebooks()];
 
-    public enum Outcome { ACCEPTED, ACK, MALFORMED, RATE_LIMITED, CRC, HEADER, REPLAY, GCM, DECODE }
+    public enum Outcome { ACCEPTED, ACK, DIAG, MALFORMED, RATE_LIMITED, NODE_RATE_LIMITED, CRC, HEADER, REPLAY, GCM, DECODE }
+
+    // ------------------------------------------------------------------------------------------ v2.1 diagnostics
+    /** Reassembles authenticated 0xDF fragments; incomplete messages expire after 30 s, at most 64 in flight. */
+    public static final class DiagReassembler {
+        public static final long TTL_MS = 30_000;
+        private static final class Partial {
+            final long firstMs;
+            final byte[][] parts;
+            int have;
+            Partial(long now, int count) { firstMs = now; parts = new byte[count][]; }
+        }
+        private final LinkedHashMap<String, Partial> inFlight = new LinkedHashMap<>();
+        private final ArrayDeque<Map<String, Object>> done = new ArrayDeque<>();
+
+        /** Returns the completed message text when this fragment completes one, else null. */
+        public synchronized String offer(int node, int epoch, byte[] payload, long nowMs) {
+            int idx = (payload[1] >> 4) & 0x0F, cnt = payload[1] & 0x0F, id = payload[2] & 0xFF;
+            inFlight.values().removeIf(p -> nowMs - p.firstMs > TTL_MS);
+            String key = node + "/" + epoch + "/" + id;
+            Partial p = inFlight.get(key);
+            if (p == null || p.parts.length != cnt) {
+                p = new Partial(nowMs, cnt);
+                inFlight.put(key, p);
+                while (inFlight.size() > 64) inFlight.remove(inFlight.keySet().iterator().next());
+            }
+            if (p.parts[idx] == null) {
+                p.parts[idx] = java.util.Arrays.copyOfRange(payload, 3, 3 + WireCodec.DIAG_DATA_BYTES);
+                p.have++;
+            }
+            if (p.have < cnt) return null;
+            inFlight.remove(key);
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            for (byte[] part : p.parts) bos.write(part, 0, part.length);
+            byte[] all = bos.toByteArray();
+            int n = all.length;
+            while (n > 0 && all[n - 1] == 0) n--;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < n; i++) {
+                int c = all[i] & 0xFF;
+                sb.append(c >= 0x20 && c < 0x7F ? (char) c : '?');   // printable ASCII only: the NOC renders it as text
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("ts", nowMs);
+            m.put("node", node);
+            m.put("bootEpoch", epoch);
+            m.put("diagId", id);
+            m.put("fragments", cnt);
+            m.put("text", sb.toString());
+            done.addFirst(m);
+            while (done.size() > 50) done.removeLast();
+            return sb.toString();
+        }
+
+        public synchronized List<Map<String, Object>> recent(int max) {
+            List<Map<String, Object>> out = new ArrayList<>();
+            for (Map<String, Object> m : done) {
+                if (out.size() >= max) break;
+                out.add(new LinkedHashMap<>(m));
+            }
+            return out;
+        }
+
+        public synchronized int inFlight() { return inFlight.size(); }
+    }
+
+    public final DiagReassembler diagnostics = new DiagReassembler();
 
     // ------------------------------------------------------------------------------------------ node state
     public static final class NodeLive {
@@ -64,6 +138,8 @@ public final class IngestPipeline {
         public volatile String entropyClass = "WARMUP";
         public volatile double entropyHmm;
         public volatile int entropySamples;
+        public volatile String entropyTrigger = "TEMP";
+        public volatile Map<String, Object> entropyChannels = Map.of();
     }
 
     /** Key frames (seq % 8 == 0) per node, needed to undo the delta coding. Small LRU per node. */
@@ -179,6 +255,7 @@ public final class IngestPipeline {
         this.entropy = entropy;
         this.resilience = resilience;
         for (int i = 0; i < 12; i++) nodes[i] = new NodeLive();
+        for (int i = 0; i < codebookFrames.length; i++) codebookFrames[i] = new AtomicLong();
     }
 
     public void onAck(BiConsumer<Opened, WireCodec.Ack> handler) { this.ackHandler = handler; }
@@ -190,10 +267,17 @@ public final class IngestPipeline {
         rxDatagrams.incrementAndGet();
         rxBytes.addAndGet(len);
         // ---- Stage 1: PRE_AUTH ------------------------------------------------------------------------
-        if (!guard.admit(source, System.nanoTime())) {
+        PreAuthGuard.Tier tier = guard.admitTier(source, System.nanoTime());
+        if (tier != PreAuthGuard.Tier.ADMIT) {
             rateLimited.incrementAndGet();
-            anomalies.raise("PRE_AUTH", "RATE_LIMIT", "WARNING", null, null, null, source, null,
-                    "token bucket 100 msg/s, burst 150 exceeded");
+            PreAuthGuard.Limits l = guard.limits();
+            String detail;
+            switch (tier) {
+                case ENDPOINT -> { rateLimitedEndpoint.incrementAndGet(); detail = String.format("endpoint bucket %.0f msg/s, burst %.0f exceeded", l.endpointRate(), l.endpointBurst()); }
+                case SOURCE_IP -> { rateLimitedSourceIp.incrementAndGet(); detail = String.format("source-IP bucket %.0f msg/s, burst %.0f exceeded (all ports of %s)", l.ipRate(), l.ipBurst(), PreAuthGuard.hostOf(source)); }
+                default -> { rateLimitedGlobal.incrementAndGet(); detail = String.format("global bucket %.0f msg/s, burst %.0f exceeded", l.globalRate(), l.globalBurst()); }
+            }
+            anomalies.raise("PRE_AUTH", "RATE_LIMIT_" + tier.name(), "WARNING", null, null, null, source, null, detail);
             return Outcome.RATE_LIMITED;
         }
         if (len != WireCodec.WIRE_BYTES) {
@@ -231,6 +315,14 @@ public final class IngestPipeline {
         }
         rv = guard.commitReplay(o.nodeId, o.bootEpoch, o.seq);
         if (rv != PreAuthGuard.ReplayVerdict.FRESH) return replay(o, rv, source);
+        if (!guard.admitNode(o.nodeId, System.nanoTime())) {
+            nodeRateLimited.incrementAndGet();
+            PreAuthGuard.Limits l = guard.limits();
+            anomalies.raise("FEC_CRYPTO", "RATE_LIMIT_NODE", "CRITICAL", o.nodeId, o.bootEpoch, o.seq, source, null,
+                    String.format("authenticated frames above %.0f msg/s (burst %.0f): key holder flooding, frames dropped before the WAL",
+                            l.nodeRate(), l.nodeBurst()));
+            return Outcome.NODE_RATE_LIMITED;
+        }
 
         if (o.isCommand()) {
             WireCodec.Ack ack = WireCodec.Ack.parse(o.payload, o.payloadLen);
@@ -243,6 +335,15 @@ public final class IngestPipeline {
                 ackHandler.accept(o, ack);
                 return Outcome.ACK;
             }
+        }
+        if (o.isDiagFragment()) {
+            diagFragments.incrementAndGet();
+            String text = diagnostics.offer(o.nodeId, o.bootEpoch, o.payload, System.currentTimeMillis());
+            if (text != null) {
+                diagMessages.incrementAndGet();
+                anomalies.raise("DIAGNOSTIC", "RTU_DIAGNOSTIC", "INFO", o.nodeId, o.bootEpoch, o.seq, source, null, text);
+            }
+            return Outcome.DIAG;
         }
         // ---- payload decode ----------------------------------------------------------------------------
         int[] fields = decodeFields(o, keyFrames);
@@ -257,19 +358,31 @@ public final class IngestPipeline {
         // ---- Stage 3: SEMANTIC entropy -----------------------------------------------------------------
         NodeLive n = nodes[o.nodeId];
         String before = n.entropyClass;
-        EntropyMonitor.Result er = entropy.update(o.nodeId, fields[WireCodec.F_TEMP]);
+        EntropyMonitor.MultiResult mr = entropy.updateChannels(o.nodeId, topology.node(o.nodeId).sector(), fields);
+        EntropyMonitor.Result er = mr.overall();
         n.entropyClass = er.classification();
         n.entropyHmm = er.hMm();
         n.entropySamples = er.samples();
+        n.entropyTrigger = mr.trigger().name();
+        Map<String, Object> chView = new LinkedHashMap<>();
+        for (Map.Entry<EntropyMonitor.Channel, EntropyMonitor.Result> e : mr.channels().entrySet()) {
+            chView.put(e.getKey().name(), com.ecogrid.util.MiniJson.obj("hmm", Math.round(e.getValue().hMm() * 1000.0) / 1000.0,
+                    "class", e.getValue().classification()));
+        }
+        n.entropyChannels = chView;
         if (er.anomalous() && !er.classification().equals(before)) {
             entropyAlerts.incrementAndGet();
             anomalies.raise("SEMANTIC", er.classification(), "CRITICAL", o.nodeId, o.bootEpoch, o.seq, source, er.hMm(),
-                    String.format("H_MM=%.3f bits over %d samples, %d occupied bins", er.hMm(), er.samples(), er.kHat()));
+                    String.format("%s channel: H_MM=%.3f bits over %d samples, %d occupied bins", mr.trigger().name(), er.hMm(),
+                            er.samples(), er.kHat()));
         }
         // ---- live view + Stage 4 hand-off --------------------------------------------------------------
         accepted.incrementAndGet();
         payloadBytes.addAndGet(o.payloadLen);
-        if (o.isCompressed()) compressedFrames.incrementAndGet();
+        if (o.isCompressed()) {
+            compressedFrames.incrementAndGet();
+            codebookFrames[o.codebookId].incrementAndGet();
+        }
         if (o.isCritical()) criticalFrames.incrementAndGet();
         n.lastSeenMs = System.currentTimeMillis();
         n.bootEpoch = o.bootEpoch;
@@ -296,7 +409,7 @@ public final class IngestPipeline {
         if (o.isCompressed()) {
             int[] ref = store.get(o.nodeId, o.bootEpoch, o.seq - o.seq % WireCodec.KEYFRAME_INTERVAL);
             if (ref == null) return null;
-            int[] d = WireCodec.huffmanDecode(o.payload, o.payloadLen);
+            int[] d = WireCodec.huffmanDecode(o.codebookId, o.payload, o.payloadLen);
             if (d == null) return null;
             fields = new int[WireCodec.NUM_FIELDS];
             for (int i = 0; i < fields.length; i++) fields[i] = WireCodec.wrap16(ref[i] + d[i]);
@@ -311,7 +424,7 @@ public final class IngestPipeline {
     /** WAL replay decoder: re-verifies CRC + GCM of the stored frame, then undoes the delta coding. */
     public TelemetryRecord decodeForReplay(byte[] frame48) {
         Opened o = WireCodec.decrypt(WireCodec.fromFrame48(frame48), keys);
-        if (o.status != Status.OK || o.isCommand()) return null;
+        if (o.status != Status.OK || o.isCommand() || o.isDiagFragment()) return null;
         int[] f = decodeFields(o, replayKeyFrames);
         if (f == null) f = decodeFields(o, keyFrames);
         if (f == null) return null;
@@ -362,7 +475,7 @@ public final class IngestPipeline {
         if ("BATTERY_VAULT".equals(spec.sector())) m.put("minSocPct", spec.minSocPct());
         if ("FILTRATION_BAY".equals(spec.sector())) { m.put("maxPm25", spec.maxPm25()); m.put("maxTds", spec.maxTdsPpm()); }
         m.put("entropy", com.ecogrid.util.MiniJson.obj("hmm", Math.round(n.entropyHmm * 1000.0) / 1000.0,
-                "class", n.entropyClass, "samples", n.entropySamples));
+                "class", n.entropyClass, "samples", n.entropySamples, "trigger", n.entropyTrigger, "channels", n.entropyChannels));
         return m;
     }
 }

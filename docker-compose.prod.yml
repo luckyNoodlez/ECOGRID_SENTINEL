@@ -1,0 +1,48 @@
+# =====================================================================================================
+# EcoGrid Sentinel v2.1 - production overlay (fail-fast secrets, PKCS#12 TLS, release RTU build)
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build -d
+#
+# Compose itself refuses to start when a required secret is missing (${VAR:?message}); the gateway then
+# re-validates everything (ECOGRID_MODE=production -> exit 78 on demo/equal/short secrets) and serves the NOC
+# API over HTTPS only. The RTU image is built with -DECOGRID_DEV_MODE=OFF: no key material in the binary.
+#
+# Required in the environment or a .env file (never committed):
+#   ECOGRID_API_TOKEN          >= 24 chars, sent by the NOC in X-EcoGrid-Token on every POST
+#   ECOGRID_UPLINK_KEY_HEX     64 hex digits (openssl rand -hex 32)
+#   ECOGRID_DOWNLINK_KEY_HEX   64 hex digits, different from the uplink key
+#   ECOGRID_TLS_PASSWORD       password of the PKCS#12 keystore
+#   ECOGRID_DB_PASSWORD        PostgreSQL password
+#   ECOGRID_TLS_P12_FILE       optional, default ./secrets/noc-tls.p12 (see tools/compose_e2e.sh for keytool)
+# =====================================================================================================
+services:
+  db:
+    environment:
+      POSTGRES_PASSWORD: ${ECOGRID_DB_PASSWORD:?set ECOGRID_DB_PASSWORD}
+
+  gateway:
+    environment:
+      ECOGRID_MODE: production
+      DB_PASSWORD: ${ECOGRID_DB_PASSWORD:?set ECOGRID_DB_PASSWORD}
+      ECOGRID_API_TOKEN: ${ECOGRID_API_TOKEN:?set ECOGRID_API_TOKEN (at least 24 characters)}
+      ECOGRID_UPLINK_KEY_HEX: ${ECOGRID_UPLINK_KEY_HEX:?set ECOGRID_UPLINK_KEY_HEX (openssl rand -hex 32)}
+      ECOGRID_DOWNLINK_KEY_HEX: ${ECOGRID_DOWNLINK_KEY_HEX:?set ECOGRID_DOWNLINK_KEY_HEX (openssl rand -hex 32)}
+      ECOGRID_TLS_KEYSTORE: /run/secrets/noc_tls_p12
+      ECOGRID_TLS_PASSWORD: ${ECOGRID_TLS_PASSWORD:?set ECOGRID_TLS_PASSWORD}
+      ECOGRID_CORS_ORIGINS: ${ECOGRID_CORS_ORIGINS:-https://localhost:8443}
+    secrets:
+      - noc_tls_p12
+
+  rtu:
+    build:
+      args:
+        ECOGRID_DEV_MODE: "OFF"
+    image: ecogrid/rtu:2.1-release
+    environment:
+      ECOGRID_MODE: production
+      ECOGRID_UPLINK_KEY_HEX: ${ECOGRID_UPLINK_KEY_HEX:?set ECOGRID_UPLINK_KEY_HEX}
+      ECOGRID_DOWNLINK_KEY_HEX: ${ECOGRID_DOWNLINK_KEY_HEX:?set ECOGRID_DOWNLINK_KEY_HEX}
+
+secrets:
+  noc_tls_p12:
+    file: ${ECOGRID_TLS_P12_FILE:-./secrets/noc-tls.p12}

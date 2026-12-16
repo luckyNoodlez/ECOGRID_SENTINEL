@@ -123,7 +123,9 @@ class Browser:
         self.port = s.getsockname()[1]
         s.close()
         self.profile = tempfile.mkdtemp(prefix="eg-noc-")
-        self.proc = subprocess.Popen([exe, "--headless=new", f"--remote-debugging-port={self.port}", f"--user-data-dir={self.profile}",
+        # CI on Ubuntu 24.04 forbids the unprivileged user namespaces Chrome's sandbox needs (AppArmor)
+        extra = ["--no-sandbox"] if sys.platform.startswith("linux") and os.environ.get("CI") else []
+        self.proc = subprocess.Popen([exe, "--headless=new", *extra, f"--remote-debugging-port={self.port}", f"--user-data-dir={self.profile}",
                                       "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-extensions",
                                       "--disable-features=msEdgeSidebarV2,Translate", "--window-size=1280,900", "about:blank"],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -145,6 +147,7 @@ class Browser:
         self.expected = []   # (substring, reason) of network lines a test step provokes on purpose
         for domain in ("Page", "Runtime", "Log"):
             self.call(f"{domain}.enable")
+        self.call("Emulation.setFocusEmulationEnabled", {"enabled": True})   # headless: keep the page focused for Tab
 
     def call(self, method, params=None, timeout=60):
         self.next_id += 1
@@ -192,9 +195,10 @@ class Browser:
                 raise TimeoutError("load " + url)
         self.pump(settle)
 
-    def key(self, key, code, vk):
+    def key(self, key, code, vk, modifiers=0):
         for t in ("keyDown", "keyUp"):
-            self.call("Input.dispatchKeyEvent", {"type": t, "key": key, "code": code, "windowsVirtualKeyCode": vk})
+            self.call("Input.dispatchKeyEvent", {"type": t, "key": key, "code": code, "windowsVirtualKeyCode": vk,
+                                                 "modifiers": modifiers})
 
     def problems(self, allow_probe):
         """Console errors / warnings / exceptions since the last call; returns (bad, tolerated)."""
@@ -407,11 +411,156 @@ def behaviour(br, base, axe_src, report):
     wait_for(br, "!!window.__egSelfTest", 20)
     st = br.eval("window.__egSelfTest && {f: window.__egSelfTest.result.framePass, t: window.__egSelfTest.result.frameTotal,"
                  " failed: window.__egSelfTest.result.failed, passed: window.__egSelfTest.result.passed, wc: window.__egSelfTest.webcrypto}")
-    check("browser codec passes 10/10 golden frames + NIST", st and st["f"] == 10 and st["t"] == 10 and st["failed"] == 0,
+    check("browser codec passes 15/15 golden frames + NIST", st and st["f"] == 15 and st["t"] == 15 and st["failed"] == 0,
           br.eval("document.getElementById('selftest-summary').textContent"))
     check("pure-JS AES-GCM equals WebCrypto", st and st["wc"] and st["wc"]["equal"], json.dumps(st and st["wc"]))
     br.eval("document.getElementById('expand-all').click()")
     check("WCAG accordion expand all", "12 of 12" in br.eval("document.getElementById('accordion-status').textContent"))
+
+    keyboard_and_live_regions(br, base, check)
+
+
+# ============================================================================== keyboard + live regions (v2.1 #15)
+# Every page must be fully operable from the keyboard in a predictable order, and its live regions must speak
+# politely and only when something happened (a region that re-announces a clock every second drowns a screen
+# reader). Ids below are the regions each page relies on; they must exist in the static HTML so assistive
+# technology registers them before any text is injected.
+LIVE_REGIONS = {
+    "index.html": ["mode-badge", "chaos-log"],
+    "zones.html": ["mode-badge", "sis-result", "zone-status"],
+    "reserve.html": ["mode-badge", "form-status"],
+    "architecture.html": ["mode-badge", "selftest-summary", "accordion-status"],
+}
+IDLE_SECONDS = 8
+MAX_IDLE_ANNOUNCEMENTS = 2
+
+KB_PROBE = r"""(function () {
+  var all = Array.prototype.slice.call(document.querySelectorAll('*'));
+  window.__egKey = function (el) { return all.indexOf(el); };
+  function visible(el) {
+    if (el.closest('[hidden],[inert],dialog:not([open])')) return false;
+    if (!el.getClientRects().length) return false;
+    var cs = getComputedStyle(el);
+    return cs.visibility !== 'hidden' && cs.display !== 'none';
+  }
+  var sel = 'a[href],button,input,select,textarea,summary,[tabindex],[contenteditable="true"]';
+  var radios = {};
+  var c = Array.prototype.slice.call(document.querySelectorAll(sel)).filter(function (el) {
+    if (el.tabIndex < 0 || el.disabled || el.type === 'hidden' || !visible(el)) return false;
+    if (el.tagName === 'SUMMARY' && el.parentElement.firstElementChild !== el) return false;
+    return true;
+  });
+  // a radio group is one tab stop: the checked radio, else the first one
+  c = c.filter(function (el) {
+    if (el.type !== 'radio') return true;
+    var g = el.name, grp = c.filter(function (x) { return x.type === 'radio' && x.name === g; });
+    var stop = grp.filter(function (x) { return x.checked; })[0] || grp[0];
+    return el === stop;
+  });
+  return {
+    expected: c.map(function (el) { return all.indexOf(el); }),
+    labels: c.map(function (el) { return el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + ' "' + (el.getAttribute('aria-label') || el.textContent || el.value || '').trim().replace(/\s+/g, ' ').slice(0, 30) + '"'; }),
+    positive: Array.prototype.slice.call(document.querySelectorAll('[tabindex]')).filter(function (el) { return el.tabIndex > 0; }).length
+  };
+})()"""
+
+KB_ACTIVE = r"""(function () {
+  var el = document.activeElement;
+  if (!el || el === document.body || el === document.documentElement) return null;
+  var r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+  var ring = (cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) > 0) || (cs.boxShadow && cs.boxShadow !== 'none');
+  var pts = [[0.5, 0.5], [0.2, 0.2], [0.8, 0.2], [0.2, 0.8], [0.8, 0.8]], seen = 0;
+  pts.forEach(function (p) {
+    var x = r.left + r.width * p[0], y = r.top + r.height * p[1];
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return;
+    var hit = document.elementFromPoint(x, y);
+    if (hit && (el === hit || el.contains(hit) || hit.contains(el) || (el.labels && Array.prototype.some.call(el.labels, function (l) { return l.contains(hit); })))) seen++;
+  });
+  return { key: window.__egKey(el), fv: el.matches(':focus-visible'), ring: !!ring, visiblePts: seen,
+           label: el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') };
+})()"""
+
+LIVE_WATCH = r"""(function () {
+  var regions = Array.prototype.slice.call(document.querySelectorAll('[aria-live],[role=status],[role=alert],[role=log]'))
+    .filter(function (el) { return el.getAttribute('aria-live') !== 'off'; });
+  window.__egLive = regions.map(function (el) { return { id: el.id || el.className, last: el.textContent, n: 0,
+    live: el.getAttribute('aria-live') || (el.getAttribute('role') === 'alert' ? 'assertive' : 'polite') }; });
+  regions.forEach(function (el, i) {
+    new MutationObserver(function () {
+      var t = el.textContent, w = window.__egLive[i];
+      if (t.trim() && t !== w.last) w.n++;
+      w.last = t;
+    }).observe(el, { childList: true, characterData: true, subtree: true });
+  });
+  return regions.length;
+})()"""
+
+
+def keyboard_and_live_regions(br, base, check):
+    for page in PAGES:
+        # ---- live regions declared in the static markup, polite, never assertive
+        html = (WEB / page).read_text(encoding="utf-8")
+        missing = []
+        for rid in LIVE_REGIONS[page]:
+            i = html.find(f'id="{rid}"')
+            tag = html[html.rfind("<", 0, i):html.find(">", i)] if i >= 0 else ""
+            if not tag or not ('role="status"' in tag or 'aria-live="polite"' in tag):
+                missing.append(rid)
+        assertive = html.count('aria-live="assertive"')
+        check(f"{page}: live regions in static HTML, polite ({len(LIVE_REGIONS[page])})", not missing and assertive == 0,
+              f"missing/not polite: {missing}" if missing else f"{assertive} assertive" if assertive else ", ".join(LIVE_REGIONS[page]))
+
+        # ---- idle chattiness: no region may keep announcing while nobody does anything
+        br.navigate(page_url(base, page), settle=3)
+        n = br.eval(LIVE_WATCH)
+        br.pump(IDLE_SECONDS)
+        live = br.eval("window.__egLive")
+        chatty = [f"{w['id']} x{w['n']}" for w in live if w["n"] > MAX_IDLE_ANNOUNCEMENTS]
+        check(f"{page}: {n} live regions quiet while idle (<= {MAX_IDLE_ANNOUNCEMENTS} in {IDLE_SECONDS}s)", not chatty,
+              "chatty: " + ", ".join(chatty) if chatty else "")
+
+        # ---- keyboard: every stop reachable with Tab, in DOM order, ring visible, not obscured; Shift+Tab reverses
+        br.navigate(page_url(base, page), settle=2)
+        probe = br.eval(KB_PROBE)
+        exp = probe["expected"]
+        seq, info = [], []
+        for _ in range(len(exp) + 25):
+            br.key("Tab", "Tab", 9)
+            a = br.eval(KB_ACTIVE)
+            if a is None:
+                if seq:
+                    break
+                continue
+            if seq and a["key"] == seq[0]:
+                break
+            if seq and a["key"] == seq[-1]:
+                continue   # <input type=date> etc.: Tab walks the control's own month/day/year fields first
+            seq.append(a["key"])
+            info.append(a)
+        mismatch = next((i for i in range(max(len(seq), len(exp))) if i >= len(seq) or i >= len(exp) or seq[i] != exp[i]), None)
+        detail = f"{len(seq)} tab stops" if mismatch is None else (
+            f"stop {mismatch}: got {info[mismatch]['label'] if mismatch < len(info) else 'end'}, "
+            f"expected {probe['labels'][mismatch] if mismatch < len(exp) else 'end'} ({len(seq)} vs {len(exp)})")
+        check(f"{page}: Tab reaches every control once, in DOM order, no positive tabindex",
+              mismatch is None and probe["positive"] == 0 and len(exp) > 0, detail)
+        noring = [x["label"] for x in info if not (x["fv"] and x["ring"])]
+        check(f"{page}: visible :focus-visible ring on all {len(info)} stops (WCAG 2.4.7)", not noring, ", ".join(noring[:5]))
+        hidden = [x["label"] for x in info if x["visiblePts"] == 0]
+        check(f"{page}: focused control never hidden behind sticky content (WCAG 2.4.11)", not hidden, ", ".join(hidden[:5]))
+        if len(exp) >= 4:
+            br.navigate(page_url(base, page), settle=1.5)
+            br.eval(KB_PROBE)
+            for _ in range(4):
+                br.key("Tab", "Tab", 9)
+            back = []
+            for _ in range(3):
+                br.key("Tab", "Tab", 9, modifiers=8)   # Shift
+                a = br.eval(KB_ACTIVE)
+                back.append(a and a["key"])
+            check(f"{page}: Shift+Tab walks the same order backwards", back == [exp[2], exp[1], exp[0]], str(back))
+        skip = info[0]["label"] if info else ""
+        check(f"{page}: first Tab stop is the skip link (WCAG 2.4.1)", br.eval(
+            "document.querySelector('.skip-link') && window.__egKey(document.querySelector('.skip-link'))") == (seq[0] if seq else -2), skip)
 
 
 def main():

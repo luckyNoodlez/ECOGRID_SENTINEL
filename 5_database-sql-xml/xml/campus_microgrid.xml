@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  EcoGrid Sentinel v2.0 - HelioGrid Campus Microgrid manifest (University of Babylon, Hillah campus pilot).
+  EcoGrid Sentinel v2.1 - HelioGrid Campus Microgrid manifest (University of Babylon, Hillah campus pilot).
   THIS FILE IS THE SINGLE SOURCE OF TRUTH. Edit it, then run:  python tools/sync_topology.py
   which validates it against microgrid_schema.xsd and regenerates the C++ header, Java codebook,
   SQL seed, browser topology script and shared/test_vectors.json.
@@ -77,4 +77,12 @@
       <SafetyLimits maxTempC="52.0" maxPm25UgM3="180.0" maxTdsPpm="350.0" edgeInterlockLocked="false"/>
     </Node>
   </Nodes>
+
+  <ServiceBindings>
+    <Binding service="GW_UPLINK"    zoneRef="ZONE_DMZ" host="10.0.2.10" protocol="udp" portFrom="5001" portTo="5001"/>
+    <Binding service="GW_NOC_API"   zoneRef="ZONE_DMZ" host="10.0.2.10" protocol="tcp" portFrom="8443" portTo="8443"/>
+    <Binding service="RTU_DOWNLINK" zoneRef="ZONE_OT"  host="*"         protocol="udp" portFrom="5002" portTo="5002"/>
+    <Binding service="DB_POSTGRES"  zoneRef="ZONE_IT"  host="10.0.3.20" protocol="tcp" portFrom="5432" portTo="5432"/>
+    <Binding service="NOC_WEB"      zoneRef="ZONE_IT"  host="10.0.3.30" protocol="tcp" portFrom="80"   portTo="80"/>
+  </ServiceBindings>
 </EcoGridTopology>

@@ -11,6 +11,14 @@ endif()
 
 find_package(Threads REQUIRED)
 
+# v2.1 release guard: the published demo AES keys are compiled in ONLY in dev mode (classroom default).
+#   cmake -S 1_edge-cpp -B build-release -DECOGRID_DEV_MODE=OFF   -> no key material in the binary;
+#   sector_sim then refuses to start without ECOGRID_UPLINK_KEY_HEX / ECOGRID_DOWNLINK_KEY_HEX.
+option(ECOGRID_DEV_MODE "Embed the published demo AES keys (classroom/lab builds only)" ON)
+if(ECOGRID_DEV_MODE)
+  add_compile_definitions(ECOGRID_DEV_MODE=1)
+endif()
+
 if(MSVC)
   add_compile_options(/W4 /permissive-)
 else()

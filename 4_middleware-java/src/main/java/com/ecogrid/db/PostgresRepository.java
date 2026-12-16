@@ -40,6 +40,10 @@ public final class PostgresRepository implements Repository {
     private volatile boolean blackout;
     private final Object ingestLock = new Object();
     private final Object apiLock = new Object();
+    /** v2.1: telemetry_readings is partitioned by day; upcoming partitions are created on connect and every 6 h. */
+    public static final long PARTITION_CHECK_INTERVAL_MS = 6L * 3600_000L;
+    private long lastPartitionCheckMs;
+    private volatile String partitionStatus = "not checked yet";
 
     public PostgresRepository(String url, String user, String password) {
         this.url = url;
@@ -56,11 +60,31 @@ public final class PostgresRepository implements Repository {
     public String probe() throws SQLException {
         synchronized (apiLock) {
             Connection c = api();
+            String info;
             try (PreparedStatement ps = c.prepareStatement("SELECT version(), (SELECT count(*) FROM nodes)");
                  ResultSet rs = ps.executeQuery()) {
                 rs.next();
-                return rs.getString(1).split(",")[0] + ", " + rs.getInt(2) + " nodes seeded";
+                info = rs.getString(1).split(",")[0] + ", " + rs.getInt(2) + " nodes seeded";
             }
+            synchronized (ingestLock) {
+                lastPartitionCheckMs = 0;
+                maintainPartitions(c);
+            }
+            return info + ", telemetry partitions " + partitionStatus;
+        }
+    }
+
+    /** Caller holds ingestLock. Best effort: a schema without partitions (or without the grant) only logs. */
+    private void maintainPartitions(Connection c) {
+        long now = System.currentTimeMillis();
+        if (lastPartitionCheckMs != 0 && now - lastPartitionCheckMs < PARTITION_CHECK_INTERVAL_MS) return;
+        lastPartitionCheckMs = now;
+        try (PreparedStatement ps = c.prepareStatement("SELECT ensure_telemetry_partitions()");
+             ResultSet rs = ps.executeQuery()) {
+            rs.next();
+            partitionStatus = "ensured (" + rs.getInt(1) + " new day partitions)";
+        } catch (SQLException e) {
+            partitionStatus = "ensure failed: " + e.getMessage();
         }
     }
 
@@ -92,6 +116,8 @@ public final class PostgresRepository implements Repository {
         }
     }
 
+    public String partitionStatus() { return partitionStatus; }
+
     static String toJson(List<TelemetryRecord> batch) {
         List<Object> arr = new ArrayList<>(batch.size());
         for (TelemetryRecord r : batch) {
@@ -120,6 +146,7 @@ public final class PostgresRepository implements Repository {
         synchronized (ingestLock) {
             try {
                 Connection c = ingest();
+                maintainPartitions(c);
                 try (PreparedStatement ps = c.prepareStatement(
                         "SELECT inserted, duplicates, rejected, loto_violations FROM ingest_telemetry_batch(?::jsonb)")) {
                     ps.setString(1, toJson(batch));

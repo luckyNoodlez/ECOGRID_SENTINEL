@@ -377,6 +377,133 @@ CREATE TRIGGER audit_logs_no_truncate BEFORE TRUNCATE ON audit_logs
     FOR EACH STATEMENT EXECUTE FUNCTION trg_audit_immutable();
 
 -- -----------------------------------------------------------------------------------------------------
+-- 6b. v2.1 partition maintenance and retention for telemetry_readings (PARTITION BY RANGE (rtu_ts)).
+--     ensure_telemetry_partitions(): idempotent; creates one partition per UTC day from p_from for
+--       p_days_ahead days. Rows already sitting in the DEFAULT partition for a new day are moved into it
+--       (PostgreSQL refuses to create a partition whose range the DEFAULT partition already holds rows for).
+--     prune_telemetry_partitions(): rolls every day older than p_retain_days up into telemetry_hourly,
+--       then DETACHes and DROPs it - O(1) retention with no table bloat - and writes one audit_logs row per
+--       partition retired. p_dry_run reports without changing anything.
+--     Schedule: the gateway calls ensure_telemetry_partitions() on connect and every 6 hours; retention is
+--     a DBA job (cron / Task Scheduler / pg_cron): SELECT * FROM prune_telemetry_partitions(90);
+-- -----------------------------------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION telemetry_partition_name(p_day DATE)
+RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$ SELECT 'telemetry_readings_' || to_char(p_day, 'YYYYMMDD') $$;
+
+CREATE OR REPLACE FUNCTION ensure_telemetry_partitions(p_from DATE DEFAULT (now() AT TIME ZONE 'UTC')::date - 1,
+                                                       p_days_ahead INTEGER DEFAULT 7)
+RETURNS INTEGER
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+    v_day     DATE;
+    v_name    TEXT;
+    v_lo      TIMESTAMPTZ;
+    v_hi      TIMESTAMPTZ;
+    v_created INTEGER := 0;
+    v_moved   BIGINT;
+BEGIN
+    IF p_days_ahead < 0 OR p_days_ahead > 366 THEN
+        RAISE EXCEPTION 'p_days_ahead must be 0..366' USING ERRCODE = 'EG422';
+    END IF;
+    FOR v_day IN SELECT generate_series(p_from, p_from + p_days_ahead, INTERVAL '1 day')::date LOOP
+        v_name := telemetry_partition_name(v_day);
+        CONTINUE WHEN to_regclass('public.' || v_name) IS NOT NULL;
+        v_lo := v_day::timestamp AT TIME ZONE 'UTC';
+        v_hi := (v_day + 1)::timestamp AT TIME ZONE 'UTC';
+        CREATE TEMP TABLE IF NOT EXISTS tmp_partition_move (LIKE telemetry_readings) ON COMMIT DROP;
+        TRUNCATE tmp_partition_move;
+        WITH moved AS (DELETE FROM telemetry_readings_default WHERE rtu_ts >= v_lo AND rtu_ts < v_hi RETURNING *)
+        INSERT INTO tmp_partition_move SELECT * FROM moved;
+        GET DIAGNOSTICS v_moved = ROW_COUNT;
+        EXECUTE format('CREATE TABLE %I PARTITION OF telemetry_readings FOR VALUES FROM (%L) TO (%L)', v_name, v_lo, v_hi);
+        IF v_moved > 0 THEN
+            INSERT INTO telemetry_readings SELECT * FROM tmp_partition_move;
+            RAISE NOTICE 'ensure_telemetry_partitions: moved % rows from the DEFAULT partition into %', v_moved, v_name;
+        END IF;
+        v_created := v_created + 1;
+    END LOOP;
+    RETURN v_created;
+END;
+$$;
+
+-- Hourly roll-up of one partition (optionally only rows before p_before). energy_kwh = mean power x covered span:
+-- n frames span n-1 intervals, so the span is scaled by n/(n-1) and capped at the hour.
+CREATE OR REPLACE FUNCTION telemetry_rollup_hourly(p_part REGCLASS, p_before TIMESTAMPTZ)
+RETURNS INTEGER
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE v_n INTEGER;
+BEGIN
+    EXECUTE format($q$
+        INSERT INTO telemetry_hourly (node_id, hour_start, frames, critical_frames, avg_power_kw, max_power_kw,
+                                      min_temp_c, max_temp_c, avg_soc_pct, max_pm25_ugm3, energy_kwh)
+        SELECT node_id, date_trunc('hour', rtu_ts), count(*), count(*) FILTER (WHERE is_critical),
+               round(avg(power_kw), 3), max(power_kw), min(temp_c), max(temp_c), round(avg(soc_pct), 1),
+               max(pm25_ugm3),
+               round(avg(power_kw) * LEAST(1.0, EXTRACT(EPOCH FROM max(rtu_ts) - min(rtu_ts)) / 3600.0
+                     * count(*) / GREATEST(count(*) - 1, 1)), 3)
+        FROM %s WHERE $1 IS NULL OR rtu_ts < $1
+        GROUP BY node_id, date_trunc('hour', rtu_ts)
+        ON CONFLICT (node_id, hour_start) DO NOTHING$q$, p_part) USING p_before;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    RETURN v_n;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION prune_telemetry_partitions(p_retain_days INTEGER DEFAULT 90, p_dry_run BOOLEAN DEFAULT FALSE)
+RETURNS TABLE (partition_name TEXT, day DATE, row_count BIGINT, hours_rolled_up INTEGER, action TEXT)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+    v_cutoff DATE := (now() AT TIME ZONE 'UTC')::date - p_retain_days;
+    r        RECORD;
+    v_rows   BIGINT;
+    v_hours  INTEGER;
+BEGIN
+    IF p_retain_days < 1 THEN
+        RAISE EXCEPTION 'retention must keep at least 1 day' USING ERRCODE = 'EG422';
+    END IF;
+    FOR r IN
+        SELECT c.relname,
+               to_date(substring(c.relname FROM 'telemetry_readings_([0-9]{8})$'), 'YYYYMMDD') AS pday
+        FROM pg_inherits i
+        JOIN pg_class c ON c.oid = i.inhrelid
+        WHERE i.inhparent = 'telemetry_readings'::regclass AND c.relname ~ '^telemetry_readings_[0-9]{8}$'
+        ORDER BY 2
+    LOOP
+        CONTINUE WHEN r.pday >= v_cutoff;
+        EXECUTE format('SELECT count(*) FROM %I', r.relname) INTO v_rows;
+        IF p_dry_run THEN
+            partition_name := r.relname; day := r.pday; row_count := v_rows; hours_rolled_up := 0; action := 'WOULD_DROP';
+            RETURN NEXT;
+            CONTINUE;
+        END IF;
+        EXECUTE format('SELECT telemetry_rollup_hourly(%L::regclass, NULL)', r.relname) INTO v_hours;
+        EXECUTE format('ALTER TABLE telemetry_readings DETACH PARTITION %I', r.relname);
+        EXECUTE format('DROP TABLE %I', r.relname);
+        INSERT INTO audit_logs (table_name, operation, row_key, old_data, new_data, app_actor)
+        VALUES ('telemetry_readings', 'DELETE', jsonb_build_object('partition', r.relname),
+                jsonb_build_object('day', r.pday, 'rows', v_rows),
+                jsonb_build_object('hourly_rows', v_hours, 'retain_days', p_retain_days), 'retention');
+        partition_name := r.relname; day := r.pday; row_count := v_rows; hours_rolled_up := v_hours; action := 'ROLLED_UP_AND_DROPPED';
+        RETURN NEXT;
+    END LOOP;
+    -- frames from a skewed RTU clock that sit in the DEFAULT partition age out the same way (row DELETE here)
+    SELECT count(*) INTO v_rows FROM telemetry_readings_default WHERE rtu_ts < v_cutoff::timestamp AT TIME ZONE 'UTC';
+    IF v_rows > 0 THEN
+        v_hours := 0;
+        IF NOT p_dry_run THEN
+            v_hours := telemetry_rollup_hourly('telemetry_readings_default'::regclass, v_cutoff::timestamp AT TIME ZONE 'UTC');
+            DELETE FROM telemetry_readings_default WHERE rtu_ts < v_cutoff::timestamp AT TIME ZONE 'UTC';
+        END IF;
+        partition_name := 'telemetry_readings_default'; day := NULL; row_count := v_rows; hours_rolled_up := v_hours;
+        action := CASE WHEN p_dry_run THEN 'WOULD_PURGE' ELSE 'ROLLED_UP_AND_PURGED' END;
+        RETURN NEXT;
+    END IF;
+END;
+$$;
+
+SELECT ensure_telemetry_partitions();
+
+-- -----------------------------------------------------------------------------------------------------
 -- 7. Read models for the NOC
 -- -----------------------------------------------------------------------------------------------------
 CREATE OR REPLACE VIEW v_node_status AS
@@ -428,12 +555,18 @@ GRANT USAGE ON SCHEMA public TO ecogrid_gateway, ecogrid_noc_readonly;
 GRANT SELECT ON zones, nodes, safety_limits, v_node_status, v_security_summary_24h, v_ingest_quality
     TO ecogrid_gateway, ecogrid_noc_readonly;
 GRANT SELECT, INSERT ON telemetry_readings, security_anomalies TO ecogrid_gateway;
+GRANT SELECT ON telemetry_hourly TO ecogrid_gateway, ecogrid_noc_readonly;
 GRANT SELECT, INSERT, UPDATE ON allocations, nodes, safety_limits TO ecogrid_gateway;
 GRANT INSERT ON audit_logs TO ecogrid_gateway;
 GRANT USAGE ON SEQUENCE allocation_receipt_seq TO ecogrid_gateway;
 GRANT EXECUTE ON FUNCTION ingest_telemetry_batch(JSONB), ingest_anomaly_batch(JSONB),
     reserve_resource(TEXT, TEXT, TEXT, DATE, INTEGER, NUMERIC, TEXT, TEXT[], TEXT, TEXT),
-    release_allocation(TEXT, TEXT), expire_allocations(), set_node_state(TEXT, TEXT, TEXT)
+    release_allocation(TEXT, TEXT), expire_allocations(), set_node_state(TEXT, TEXT, TEXT),
+    ensure_telemetry_partitions(DATE, INTEGER)
     TO ecogrid_gateway;
+-- retention destroys raw history: a DBA job, never the network-facing gateway
+REVOKE EXECUTE ON FUNCTION prune_telemetry_partitions(INTEGER, BOOLEAN) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION telemetry_rollup_hourly(REGCLASS, TIMESTAMPTZ) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION ensure_telemetry_partitions(DATE, INTEGER) FROM PUBLIC;
 -- release_loto() is deliberately NOT granted to the gateway: lifting a LOTO is a human, on-site action.
 REVOKE EXECUTE ON FUNCTION release_loto(TEXT, TEXT) FROM PUBLIC;

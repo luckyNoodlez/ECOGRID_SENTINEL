@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# EcoGrid Sentinel v2.1 pre-commit hook (roadmap #1). Enable once per clone:
+#     git config core.hooksPath .githooks
+# Blocks a commit whose generated files (C++/Java/SQL/JS headers, golden vectors) have drifted from the XML
+# single source of truth, or whose XML no longer validates against the XSD 1.0 + XSD 1.1 schemas.
+# Fix with:  python tools/sync_topology.py   (then stage the regenerated files)
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+# Take the first interpreter that really runs (on Windows "python3" may be the Microsoft Store stub) and has xmlschema.
+PY=""
+for c in python3 python py ../_toolchain/python/tools/python.exe; do
+    if command -v "$c" >/dev/null 2>&1 && "$c" -c "import xmlschema" >/dev/null 2>&1; then PY=$c; break; fi
+done
+if [ -z "$PY" ]; then echo "pre-commit: no Python with xmlschema found (pip install xmlschema), SSOT check skipped" >&2; exit 0; fi
+if ! "$PY" tools/sync_topology.py --check; then
+    echo "pre-commit: SSOT drift - run 'python tools/sync_topology.py', stage the result, commit again" >&2
+    exit 1
+fi

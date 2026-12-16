@@ -1,6 +1,7 @@
 package com.ecogrid;
 
 import com.ecogrid.api.NocHttpBridge;
+import com.ecogrid.codec.Codebooks;
 import com.ecogrid.codec.WireCodec;
 import com.ecogrid.codec.WireCodec.Opened;
 import com.ecogrid.config.Topology;
@@ -83,10 +84,13 @@ final class SelfTest {
             Topology topo = t.topology(repoRoot, tmp);
             t.golden(vectors, topo);
             t.guard();
+            t.multiChannel();
             IngestPipelineFixture fx = t.pipeline(topo, tmp);
             t.resilience(topo, tmp, fx);
+            t.walGroupCommit(tmp);
             t.reservations(topo);
             t.http(topo, tmp, repoRoot);
+            t.production(topo, tmp);
         } catch (Exception e) {
             t.fail++;
             System.out.println("  ABORTED: " + e);
@@ -182,6 +186,14 @@ final class SelfTest {
         boolean same = lens.size() == mine.length;
         for (int i = 0; same && i < mine.length; i++) same = ((Number) lens.get(i)).intValue() == mine[i];
         check(same, "Huffman codebook_v1 bit lengths match");
+        List<Object> books = (List<Object>) doc.get("codebooks");
+        boolean sameBooks = books != null && books.size() == WireCodec.numCodebooks();
+        for (int b = 0; sameBooks && b < books.size(); b++) {
+            int[] mb = WireCodec.codebookLengths(b);
+            List<Object> jb = (List<Object>) books.get(b);
+            for (int i = 0; sameBooks && i < mb.length; i++) sameBooks = ((Number) jb.get(i)).intValue() == mb[i];
+        }
+        check(sameBooks, "v2.1 codebooks 0..3 bit lengths match Codebooks.java");
         System.out.println("    NIST AES-256 / GCM TC16 / CRC-32 / codebook: OK");
 
         int framePass = 0;
@@ -197,7 +209,12 @@ final class SelfTest {
                 byte[] payload;
                 int len;
                 int flags = (int) MiniJson.num(in, "flags", 0);
-                if ("command".equals(in.get("kind"))) {
+                int codebookId = 0;
+                int minor = (int) MiniJson.num(in, "minor", WireCodec.PROTO_MINOR_V21);
+                if ("diagnostic".equals(in.get("kind"))) {
+                    payload = WireCodec.diagPayloads((int) MiniJson.num(in, "diag_id", 0), MiniJson.unhex((String) in.get("message_hex"))).get(0);
+                    len = WireCodec.CIPHER_SLOT;
+                } else if ("command".equals(in.get("kind"))) {
                     Map<String, Object> c = (Map<String, Object>) in.get("command");
                     payload = new WireCodec.DownlinkCommand((int) MiniJson.num(c, "opcode", 0), (int) MiniJson.num(c, "target_node", 0),
                             (int) MiniJson.num(c, "arg_x10", 0), (int) MiniJson.num(c, "operator_role", 0)).serialize();
@@ -205,8 +222,11 @@ final class SelfTest {
                 } else {
                     int[] fields = ints((List<Object>) in.get("fields"));
                     int[] ref = in.get("reference_fields") == null ? null : ints((List<Object>) in.get("reference_fields"));
-                    WireCodec.Payload p = WireCodec.choosePayload(fields, MiniJson.num(in, "seq_nonce", 0), ref);
+                    int profile = WireCodec.profileCodebook(topo.node((int) MiniJson.num(in, "node_id", 0)).sector());
+                    WireCodec.Payload p = WireCodec.choosePayloadV21(profile, fields, MiniJson.num(in, "seq_nonce", 0), ref);
                     check(p.compressed() == Boolean.TRUE.equals(ee.get("compressed")), id + " compressed decision");
+                    check(p.codebookId() == MiniJson.num(ee, "codebook_id", -1), id + " codebook id " + p.codebookId());
+                    codebookId = p.codebookId();
                     payload = p.bytes();
                     len = p.len();
                     if (p.compressed()) flags |= WireCodec.FLAG_COMPRESSED;
@@ -215,7 +235,7 @@ final class SelfTest {
                 check(MiniJson.hex(payload, 0, len).equals(ee.get("payload_hex")), id + " payload bytes");
                 byte[] frame = WireCodec.sealFrame(keys.get(keyId), (int) MiniJson.num(in, "node_id", 0), keyId,
                         (int) MiniJson.num(in, "boot_epoch", 0), MiniJson.num(in, "seq_nonce", 0), MiniJson.num(in, "unix_ts", 0),
-                        payload, len, flags);
+                        payload, len, flags, codebookId, minor);
                 check(MiniJson.hex(frame).equals(ee.get("frame48_hex")), id + " sealed 48 B frame (AES-GCM + CRC)");
                 if (ee.get("wire84_hex") != null) check(MiniJson.hex(WireCodec.fecEncode(frame)).equals(ee.get("wire84_hex")), id + " Hamming 84 B wire");
             }
@@ -228,13 +248,22 @@ final class SelfTest {
             if (ed.containsKey("boot_epoch")) check(op.bootEpoch == MiniJson.num(ed, "boot_epoch", -1), id + " boot_epoch");
             if (ed.containsKey("seq_nonce")) check(op.seq == MiniJson.num(ed, "seq_nonce", -1), id + " seq_nonce");
             if (ed.containsKey("key_id")) check(op.keyId == MiniJson.num(ed, "key_id", -1), id + " key_id");
+            if (ed.containsKey("minor")) check(op.minor == MiniJson.num(ed, "minor", -1), id + " protocol minor");
+            if (ed.containsKey("codebook_id")) check(op.codebookId == MiniJson.num(ed, "codebook_id", -1), id + " codebook id");
+            if ("OK".equals(ed.get("status"))) check(op.isDiagFragment() == ed.containsKey("diag"), id + " diagnostic fragment detection");
+            if (ed.containsKey("diag") && op.payload != null) {
+                Map<String, Object> dg = (Map<String, Object>) ed.get("diag");
+                check(((op.payload[1] >> 4) & 0x0F) == MiniJson.num(dg, "index", -1) && (op.payload[1] & 0x0F) == MiniJson.num(dg, "count", -1)
+                        && (op.payload[2] & 0xFF) == MiniJson.num(dg, "diag_id", -1)
+                        && MiniJson.hex(op.payload, 3, WireCodec.DIAG_DATA_BYTES).equals(dg.get("data_hex")), id + " diagnostic fragment fields");
+            }
             if (ed.containsKey("payload_hex") && op.payload != null) {
                 check(MiniJson.hex(op.payload, 0, op.payloadLen).equals(ed.get("payload_hex")), id + " decrypted payload");
             }
             if (ed.containsKey("fields") && op.payload != null) {
                 int[] got;
                 if (op.isCompressed()) {
-                    int[] d = WireCodec.huffmanDecode(op.payload, op.payloadLen);
+                    int[] d = WireCodec.huffmanDecode(op.codebookId, op.payload, op.payloadLen);
                     int[] ref = ints((List<Object>) in.get("reference_fields"));
                     got = new int[WireCodec.NUM_FIELDS];
                     for (int i = 0; d != null && i < got.length; i++) got[i] = WireCodec.wrap16(ref[i] + d[i]);
@@ -259,7 +288,7 @@ final class SelfTest {
             if (ok) framePass++;
             System.out.printf("    [%s] %s %-28s -> %s%s%n", ok ? "PASS" : "FAIL", id, v.get("name"), op.status, sis);
         }
-        check(framePass == 10 && fv.size() == 10, "10/10 frame vectors");
+        check(framePass == fv.size() && fv.size() >= 15, framePass + "/" + fv.size() + " frame vectors");
         int entPass = 0;
         for (Object o : (List<Object>) doc.get("entropy_vectors")) {
             Map<String, Object> e = (Map<String, Object>) o;
@@ -273,6 +302,48 @@ final class SelfTest {
             System.out.printf("    [%s] entropy %-16s H_MM=%.4f k=%d %s%n", ok ? "PASS" : "FAIL", e.get("name"), r.hMm(), r.kHat(), r.classification());
         }
         System.out.printf("    frame vectors %d/10, entropy vectors %d/3%n", framePass, entPass);
+        endSection(name);
+    }
+
+    // ====================================================================================== 3b. multi-channel entropy
+    private void multiChannel() {
+        String name = "Stage 3 multi-channel residual entropy (v2.1)";
+        section(name);
+        java.util.Random r = new java.util.Random(1010);
+        // (a) temperature plausible, current fuzzed: the v2.0 temperature-only detector misses it, POWER catches it
+        EntropyMonitor m = new EntropyMonitor(12), legacy = new EntropyMonitor(12);
+        EntropyMonitor.MultiResult mr = null;
+        for (int i = 0; i < 300; i++) {
+            int temp = 410 + (int) Math.round(r.nextGaussian() * 1.2);
+            int[] f = {4000 + (int) Math.round(r.nextGaussian() * 3), r.nextInt(6000) - 3000, temp, 812, 0};
+            mr = m.updateChannels(2, "SOLAR_BANK", f);
+            legacy.update(2, temp);
+        }
+        check(!legacy.current(2).anomalous(), "temperature-only detector misses the current fuzzing (" + legacy.current(2).classification() + ")");
+        check(mr.overall().classification().equals("ANOMALY_FUZZING_SPOOF") && mr.trigger() == EntropyMonitor.Channel.POWER,
+                "multi-channel: current fuzzing -> ANOMALY_FUZZING_SPOOF on POWER (H_MM=" + fmt(mr.overall().hMm()) + ")");
+        // (b) steady temperature next to a live, noisy power reading: no longer a stuck false alarm
+        EntropyMonitor m2 = new EntropyMonitor(12);
+        for (int i = 0; i < 300; i++) {
+            mr = m2.updateChannels(5, "BATTERY_VAULT", new int[] {4000 + (int) Math.round(r.nextGaussian() * 3),
+                    1440 + (int) Math.round(r.nextGaussian() * 4), 302, 7400 + i / 10, 0});
+        }
+        check(mr.channels().get(EntropyMonitor.Channel.TEMP).classification().equals("ANOMALY_STUCK_REPLAY") && !mr.anomalous(),
+                "steady temperature with live power -> " + mr.overall().classification() + " (no false STUCK alarm)");
+        check(!mr.channels().get(EntropyMonitor.Channel.SOC).anomalous(),
+                "battery SoC charging ramp: 2nd-order residual stays " + mr.channels().get(EntropyMonitor.Channel.SOC).classification());
+        // (c) frozen snapshot of every field (cloned RTU replaying re-signed values) -> STUCK
+        EntropyMonitor m3 = new EntropyMonitor(12);
+        for (int i = 0; i < 100; i++) mr = m3.updateChannels(9, "FILTRATION_BAY", new int[] {4000, 1700, 330, 240, 152});
+        check(mr.overall().classification().equals("ANOMALY_STUCK_REPLAY"), "frozen snapshot on every channel -> ANOMALY_STUCK_REPLAY");
+        // (d) SoC fuzzing on an otherwise healthy battery node -> SOC channel
+        EntropyMonitor m4 = new EntropyMonitor(12);
+        for (int i = 0; i < 300; i++) {
+            mr = m4.updateChannels(6, "BATTERY_VAULT", new int[] {4000 + (int) Math.round(r.nextGaussian() * 3),
+                    1440 + (int) Math.round(r.nextGaussian() * 4), 302 + (int) Math.round(r.nextGaussian()), r.nextInt(1000), 0});
+        }
+        check(mr.anomalous() && mr.trigger() == EntropyMonitor.Channel.SOC, "SoC fuzzing -> " + mr.overall().classification() + " on " + mr.trigger());
+        System.out.println("    channels by sector: SOLAR {TEMP, POWER, IRRADIANCE}, BATTERY {TEMP, POWER, SOC}, FILTRATION {TEMP, POWER, PM25, TDS}");
         endSection(name);
     }
 
@@ -296,6 +367,29 @@ final class SelfTest {
         check(g.checkReplay(4, 7, 30) == PreAuthGuard.ReplayVerdict.TOO_OLD, "seq 30 (70 behind) = TOO_OLD");
         check(g.commitReplay(4, 8, 1) == PreAuthGuard.ReplayVerdict.FRESH, "reboot to epoch 8 accepted from seq 1");
         check(g.checkReplay(4, 7, 101) == PreAuthGuard.ReplayVerdict.STALE_EPOCH, "old epoch 7 now STALE_EPOCH");
+        // v2.1 tiers: port rotation is capped per source IP; the per-IP flooder does not drain the global bucket
+        PreAuthGuard t = new PreAuthGuard();
+        long t1 = 5_000_000_000L;
+        int rotated = 0;
+        for (int port = 1; port <= 100; port++) {
+            for (int i = 0; i < 150; i++) if (t.admit("10.6.6.7:" + port, t1)) rotated++;
+        }
+        check(rotated == 1500, "port rotation (100 ports x 150): source-IP bucket admits exactly 1,500 (got " + rotated + ")");
+        check(t.admitTier("10.6.6.7:101", t1) == PreAuthGuard.Tier.SOURCE_IP, "101st port of the same IP dropped at the SOURCE_IP tier");
+        int others = 0;
+        for (int h = 1; h <= 20; h++) if (t.admit("10.0.1." + h + ":40000", t1)) others++;
+        check(others == 20, "20 other source IPs still admitted: the flooder did not drain the global bucket (" + others + "/20)");
+        PreAuthGuard gl = new PreAuthGuard(PreAuthGuard.Limits.defaults());
+        int glOk = 0;
+        for (int h = 0; h < 400; h++) for (int i = 0; i < 10; i++) if (gl.admit("10.9." + (h / 250) + "." + (h % 250) + ":7", t1)) glOk++;
+        check(glOk == 3000 && gl.admitTier("10.9.9.9:7", t1) == PreAuthGuard.Tier.GLOBAL,
+                "400 IPs x 10 msgs: global bucket admits exactly its 3,000 burst, then drops at the GLOBAL tier (" + glOk + ")");
+        check(PreAuthGuard.hostOf("fd00:ec0:1::11:40000").equals("fd00:ec0:1::11") && PreAuthGuard.hostOf("[fd00::1]:5").equals("fd00::1")
+                && PreAuthGuard.hostOf("10.0.1.11:40000").equals("10.0.1.11"), "IPv4 / IPv6 source host extraction");
+        int nodeOk = 0;
+        for (int i = 0; i < 400; i++) if (t.admitNode(3, t1)) nodeOk++;
+        check(nodeOk == 150 && t.admitNode(4, t1), "authenticated per-node bucket: node 3 capped at its 150 burst, node 4 unaffected");
+        System.out.println("    tiers endpoint 100/150 -> source IP 1000/1500 -> global 2000/3000; per-node 100/150 after GCM: OK");
         System.out.println("    token bucket 100/s burst 150, 64-slot window per (node, boot_epoch): OK");
         endSection(name);
     }
@@ -318,10 +412,12 @@ final class SelfTest {
         }
 
         byte[] frame(int[] fields, int extraFlags) {
-            WireCodec.Payload p = WireCodec.choosePayload(fields, seq, seq % WireCodec.KEYFRAME_INTERVAL == 0 ? null : keyFields);
+            WireCodec.Payload p = WireCodec.choosePayloadV21(Codebooks.PROFILE[node / 4], fields, seq,
+                    seq % WireCodec.KEYFRAME_INTERVAL == 0 ? null : keyFields);
             if (seq % WireCodec.KEYFRAME_INTERVAL == 0) keyFields = fields.clone();
             int flags = extraFlags | (p.compressed() ? WireCodec.FLAG_COMPRESSED : 0);
-            byte[] f = WireCodec.sealFrame(key, node, WireCodec.KEY_ID_UPLINK, epoch, seq, 1_797_380_000L + seq, p.bytes(), p.len(), flags);
+            byte[] f = WireCodec.sealFrame(key, node, WireCodec.KEY_ID_UPLINK, epoch, seq, 1_797_380_000L + seq, p.bytes(), p.len(), flags,
+                    p.codebookId(), WireCodec.PROTO_MINOR_V21);
             seq++;
             sentFrames.add(f);
             return f;
@@ -365,7 +461,7 @@ final class SelfTest {
         int[] f0 = {6105, 1601, temp, 851, 0};
         byte[] wire = s1.wire(f0, 0);
         byte[] noisy = wire.clone();
-        for (int cw = 0; cw < 30; cw++) flipBit(noisy, cw * 7 + rnd.nextInt(7));
+        for (int cw = 0; cw < 30; cw++) flipBit(noisy, WireCodec.codewordBit(cw, rnd.nextInt(7)));
         long repBefore = p.fecBitsRepaired.get();
         check(p.process(noisy, 84, "10.0.1.11:40000") == IngestPipeline.Outcome.ACCEPTED, "30 single-bit errors repaired, frame accepted");
         check(p.fecBitsRepaired.get() - repBefore == 30, "30 bits counted as repaired");
@@ -373,8 +469,8 @@ final class SelfTest {
         check(p.process(wire, 84, "10.0.1.11:40000") == IngestPipeline.Outcome.REPLAY, "verbatim replay rejected by anti-replay");
         // burst: 2 errors in one codeword -> miscorrection -> CRC-32 catches it
         byte[] burst = s1.wire(f0, 0);
-        flipBit(burst, 7 * 20);
-        flipBit(burst, 7 * 20 + 3);
+        flipBit(burst, WireCodec.codewordBit(20, 0));
+        flipBit(burst, WireCodec.codewordBit(20, 3));
         check(p.process(burst, 84, "10.0.1.11:40000") == IngestPipeline.Outcome.CRC, "2-bit burst in one codeword -> CRC-32 reject");
         // MITM: ciphertext bit flipped, CRC recomputed -> GCM tag rejects
         byte[] fr = s1.frame(f0, 0);
@@ -421,6 +517,63 @@ final class SelfTest {
         check(p.process(WireCodec.fecEncode(ack), 84, "10.0.1.32:40000") == IngestPipeline.Outcome.ACK, "ACK frame routed to command bus");
         check(lastAck.get() != null && lastAck.get().verdict() == WireCodec.SisVerdict.REJECT_MAINTENANCE_LOTO && lastAck.get().commandSeq() == 42,
                 "ACK carries REJECT_MAINTENANCE_LOTO for command 42");
+
+        // v2.1: a 60-bit RF burst of adjacent wire bits is spread over 60 codewords by the 96 x 7 interleaver
+        long accBefore = p.accepted.get();
+        SimRtu f1 = new SimRtu(keys.uplink(), 8, 5, 0);
+        byte[] bw = f1.wire(new int[] {4001, 1125, 349, 241, 151}, 0);
+        for (int b = 200; b < 260; b++) flipBit(bw, b);
+        long rb = p.fecBitsRepaired.get();
+        check(p.process(bw, 84, "10.0.1.31:40000") == IngestPipeline.Outcome.ACCEPTED && p.fecBitsRepaired.get() - rb == 60,
+                "60-bit RF burst repaired by the interleaver, frame accepted");
+        byte[] v20 = WireCodec.fecEncode(WireCodec.fromFrame48(f1.sentFrames.get(0)).frame48, 1);
+        flipBit(v20, 200); flipBit(v20, 201); flipBit(v20, 202);
+        check(WireCodec.openWire(keys, v20).status == WireCodec.Status.CRC32_MISMATCH, "same burst without interleaving (depth 1) is not repairable");
+        // v2.1: battery deltas coded with the trained BATTERY_VAULT codebook (key_id[7:4] = 2)
+        SimRtu b3 = new SimRtu(keys.uplink(), 6, 5, 0);
+        p.process(b3.wire(new int[] {7408, 568, 302, 812, 0}, 0), 84, "10.0.1.23:40000");
+        long cb2 = p.codebookFrames[2].get();
+        check(p.process(b3.wire(new int[] {7408, 568, 302, 813, 0}, 0), 84, "10.0.1.23:40000") == IngestPipeline.Outcome.ACCEPTED
+                && p.codebookFrames[2].get() == cb2 + 1 && p.nodes[6].fields[3] == 813, "B3 delta frame decoded with profile codebook 2");
+        // v2.1: diagnostic message in 3 authenticated fragments, delivered out of order, reassembled once
+        List<byte[]> frags = WireCodec.diagPayloads(7, "B3 SIS: SoC floor 20% hold".getBytes(StandardCharsets.US_ASCII));
+        int[] order = {2, 0, 1};
+        IngestPipeline.Outcome last = null;
+        for (int k : order) {
+            byte[] df = WireCodec.sealFrame(keys.uplink(), 6, 1, 5, b3.seq + k, 1_797_380_500L, frags.get(k), 12, 0);
+            last = p.process(WireCodec.fecEncode(df), 84, "10.0.1.23:40000");
+        }
+        b3.seq += 3;
+        List<Map<String, Object>> diags = p.diagnostics.recent(1);
+        check(last == IngestPipeline.Outcome.DIAG && p.diagMessages.get() == 1 && !diags.isEmpty()
+                && "B3 SIS: SoC floor 20% hold".equals(diags.get(0).get("text")), "26-byte RTU diagnostic reassembled from 3 out-of-order fragments");
+        byte[] dupe = WireCodec.sealFrame(keys.uplink(), 6, 1, 5, b3.seq - 3, 1_797_380_500L, frags.get(0), 12, 0);
+        check(p.process(WireCodec.fecEncode(dupe), 84, "10.0.1.23:40000") == IngestPipeline.Outcome.REPLAY && p.diagMessages.get() == 1,
+                "replayed diagnostic fragment rejected by anti-replay");
+        // v2.1: unknown codebook id and unsupported minor version are header rejects
+        byte[] badBook = WireCodec.sealFrame(keys.uplink(), 6, 1, 5, b3.seq++, 1_797_380_600L, new byte[] {1, 2, 3}, 3,
+                WireCodec.FLAG_COMPRESSED, 9, WireCodec.PROTO_MINOR_V21);
+        check(p.process(WireCodec.fecEncode(badBook), 84, "10.0.1.23:40000") == IngestPipeline.Outcome.HEADER, "codebook id 9 -> header reject");
+        byte[] badMinor = WireCodec.sealFrame(keys.uplink(), 6, 1, 5, b3.seq++, 1_797_380_600L, new byte[10], 10, 0, 0, 3);
+        check(p.process(WireCodec.fecEncode(badMinor), 84, "10.0.1.23:40000") == IngestPipeline.Outcome.HEADER, "protocol minor 3 -> header reject");
+        byte[] book1OnMinor1 = WireCodec.sealFrame(keys.uplink(), 6, 1, 5, b3.seq++, 1_797_380_600L, new byte[] {1, 2, 3}, 3,
+                WireCodec.FLAG_COMPRESSED, 1, WireCodec.CODEC_VER_1);
+        check(p.process(WireCodec.fecEncode(book1OnMinor1), 84, "10.0.1.23:40000") == IngestPipeline.Outcome.HEADER,
+                "codebook nibble on a minor-1 (v2.0) frame -> header reject");
+        check(p.accepted.get() - accBefore == 3, "v2.1 checks: exactly 3 telemetry frames accepted");
+        // v2.1: an authenticated key holder (node S4, fresh seqs) flooding from many source ports is stopped by the
+        // per-node bucket after GCM, before the WAL; other nodes keep flowing
+        SimRtu s4 = new SimRtu(keys.uplink(), 3, 5, 0);
+        long nrl = p.nodeRateLimited.get(), acc4 = p.accepted.get();
+        int floodOk = 0;
+        for (int i = 0; i < 400; i++) {
+            if (p.process(s4.wire(new int[] {6000 + (i % 7), 1500, 400 + (i % 5), 800, 0}, 0), 84, "10.0.1.14:" + (41000 + i))
+                    == IngestPipeline.Outcome.ACCEPTED) floodOk++;
+        }
+        long dropped4 = p.nodeRateLimited.get() - nrl;   // burst 150 + refill at 100/s during the loop's wall time
+        check(dropped4 >= 200 && floodOk >= 150 && floodOk <= 200, "key-holder flood: per-node bucket admits " + floodOk + " of 400, drops "
+                + (p.nodeRateLimited.get() - nrl) + " after GCM");
+        check(p.accepted.get() - acc4 == floodOk, "dropped key-holder frames never reached the DB queue");
         long anomalies = p.anomalies.total.get();
         System.out.printf("    rejected: CRC %d, GCM %d, header %d, replay %d, rate-limited %d, malformed %d; anomalies raised %d%n",
                 p.crcRejected.get(), p.gcmRejected.get(), p.headerRejected.get(), p.replayRejected.get(), p.rateLimited.get(),
@@ -432,6 +585,81 @@ final class SelfTest {
         fx.pipeline = p;
         fx.keys = keys;
         return fx;
+    }
+
+    // ====================================================================================== 5b. WAL group commit (v2.1)
+    private void walGroupCommit(Path tmp) throws Exception {
+        String name = "WAL group commit (64 records or 10 ms)";
+        section(name);
+        Random rnd = new Random(11);
+        java.util.function.Supplier<byte[]> frame = () -> {
+            byte[] f = new byte[48];
+            rnd.nextBytes(f);
+            return f;
+        };
+        // baseline: the v2.0 behaviour, one synchronous append + fsync per spilled frame
+        CircuitBreakerAndWal.DiskWal base = new CircuitBreakerAndWal.DiskWal(tmp.resolve("wal-gc-base"));
+        int nBase = 200;
+        long t0 = System.nanoTime();
+        for (int i = 0; i < nBase; i++) base.append(List.of(frame.get()));
+        double baseMs = (System.nanoTime() - t0) / 1e6;
+        long baseFsyncs = base.fsyncs();
+        base.close();
+
+        CircuitBreakerAndWal.DiskWal wal = new CircuitBreakerAndWal.DiskWal(tmp.resolve("wal-gc"));
+        int n = 5000;
+        List<byte[]> sent = new ArrayList<>(n);
+        t0 = System.nanoTime();
+        for (int i = 0; i < n; i++) {
+            byte[] f = frame.get();
+            sent.add(f);
+            wal.enqueue(f);
+        }
+        double enqueueMs = (System.nanoTime() - t0) / 1e6;
+        long deadline = System.currentTimeMillis() + 3000;
+        while ((wal.staged() > 0 || wal.pending() < n) && System.currentTimeMillis() < deadline) Thread.sleep(1);
+        double groupMs = (System.nanoTime() - t0) / 1e6;
+        check(wal.pending() == n && wal.staged() == 0, n + " staged frames committed by the group committer (" + wal.pending() + ")");
+        double perFsync = (double) n / wal.fsyncs();
+        check(wal.fsyncs() <= n / 8, "group commit: " + wal.fsyncs() + " fsyncs for " + n + " frames ("
+                + String.format("%.1f", perFsync) + " records/fsync; v2.0 baseline 1.0)");
+        check(baseFsyncs == nBase, "baseline per-frame append = 1 fsync per frame (" + baseFsyncs + ")");
+        CircuitBreakerAndWal.DiskWal.ReadBatch rb = wal.read(n + 10);
+        boolean inOrder = rb.frames().size() == n && rb.corrupt() == 0;
+        for (int i = 0; inOrder && i < n; i++) inOrder = java.util.Arrays.equals(rb.frames().get(i), sent.get(i));
+        check(inOrder, "all " + n + " frames read back intact (CRC-32) and in arrival order");
+        System.out.printf("    per-frame fsync: %.3f ms/frame (%d frames, %.0f ms); group commit: %.3f ms/frame "
+                + "(%d frames, %.0f ms incl. drain, enqueue %.1f ms), max group %d, x%.0f fewer fsyncs%n",
+                baseMs / nBase, nBase, baseMs, groupMs / n, n, groupMs, enqueueMs, wal.maxGroup(), perFsync);
+        wal.commit(rb);
+
+        // latency bound: a single overflow frame is durable within the 10 ms window (+ scheduler slack)
+        long before = wal.pending();
+        t0 = System.nanoTime();
+        wal.enqueue(frame.get());
+        while (wal.pending() == before && System.nanoTime() - t0 < 1_000_000_000L) Thread.sleep(0, 200_000);
+        double latMs = (System.nanoTime() - t0) / 1e6;
+        check(wal.pending() == before + 1 && latMs < 60, String.format("lone frame committed by the 10 ms timer after %.1f ms", latMs));
+
+        // ordering: a bulk spill (breaker OPEN) drains the stage first, in one fsync
+        byte[] a = frame.get();
+        byte[] b = frame.get();
+        long fs = wal.fsyncs();
+        wal.enqueue(a);
+        wal.append(List.of(b));
+        CircuitBreakerAndWal.DiskWal.ReadBatch rb2 = wal.read(10);
+        int k = rb2.frames().size();
+        check(k >= 2 && java.util.Arrays.equals(rb2.frames().get(k - 2), a) && java.util.Arrays.equals(rb2.frames().get(k - 1), b)
+                && wal.fsyncs() - fs <= 2, "bulk append commits the staged frame first (order preserved)");
+        wal.commit(rb2);
+
+        // graceful stop: close() commits what is staged; a restart finds it
+        for (int i = 0; i < 5; i++) wal.enqueue(frame.get());
+        wal.close();
+        CircuitBreakerAndWal.DiskWal again = new CircuitBreakerAndWal.DiskWal(tmp.resolve("wal-gc"));
+        check(again.pending() == 5, "close() commits staged frames; restart sees " + again.pending() + " pending");
+        again.close();
+        endSection(name);
     }
 
     // ====================================================================================== 5. resilience
@@ -608,6 +836,11 @@ final class SelfTest {
             check(r.statusCode() == 409 && r.body().contains("EG001"), "POST /api/reserve F2 -> 409 EG001 (LOTO)");
             r = post(c, base + "/api/reserve", "{}", "https://evil.example");
             check(r.statusCode() == 403, "foreign Origin -> 403");
+            r = post(c, base + "/api/reserve", "{}", base);
+            check(r.statusCode() != 403 && base.equals(r.headers().firstValue("Access-Control-Allow-Origin").orElse("")),
+                    "same-origin POST from the page this gateway serves is allowed on any port (" + r.statusCode() + ")");
+            r = post(c, base + "/api/reserve", "{}", "http://127.0.0.1:1");
+            check(r.statusCode() == 403, "same host, other port -> 403");
             HttpResponse<String> trav = c.send(HttpRequest.newBuilder(URI.create(base + "/%2e%2e/%2e%2e/README.md")).build(),
                     HttpResponse.BodyHandlers.ofString());
             check(trav.statusCode() == 404, "path traversal blocked (" + trav.statusCode() + ")");
@@ -653,6 +886,151 @@ final class SelfTest {
             rt.close();
             rtu.close();
         }
+        endSection(name);
+    }
+
+    // ====================================================================================== 8. production policy
+    /**
+     * v2.1: ECOGRID_MODE=production fails fast without secrets, rejects demo/equal/short secrets, serves the NOC API
+     * over PKCS#12 TLS only, and enforces X-EcoGrid-Token on every POST. Also proves the per-thread Cipher pool.
+     */
+    private void production(Topology topo, Path tmp) throws Exception {
+        String name = "production policy + PKCS#12 TLS + API token";
+        section(name);
+        java.util.function.Function<Map<String, String>, String> probe = env -> {
+            try {
+                com.ecogrid.config.SecurityPolicy.fromEnv(env);
+                return "OK";
+            } catch (com.ecogrid.config.SecurityPolicy.ConfigException e) {
+                return String.join(" | ", e.problems());
+            }
+        };
+        String up = "8f1c2a7e44d90b3e5a6f718293a4b5c6d7e8f90112233445566778899aabbccd";
+        String dn = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809";
+        String token = "noc-" + java.util.UUID.randomUUID();
+        com.ecogrid.config.SecurityPolicy lab = com.ecogrid.config.SecurityPolicy.fromEnv(Map.of());
+        check(!lab.production() && lab.demoKeys() && !lab.tokenRequired(), "lab mode (default): demo keys, no token, plain HTTP");
+        String empty = probe.apply(Map.of("ECOGRID_MODE", "production"));
+        check(empty.contains("ECOGRID_API_TOKEN is required") && empty.contains("ECOGRID_UPLINK_KEY_HEX is required")
+                && empty.contains("ECOGRID_DOWNLINK_KEY_HEX is required") && empty.contains("ECOGRID_TLS_KEYSTORE"),
+                "production without secrets: all 4 problems reported at once");
+        String demoHex = java.util.HexFormat.of().formatHex(WireCodec.demoKey(true));
+        check(probe.apply(Map.of("ECOGRID_MODE", "production", "ECOGRID_UPLINK_KEY_HEX", demoHex)).contains("published demo key"),
+                "production rejects the published demo key");
+        check(probe.apply(Map.of("ECOGRID_MODE", "production", "ECOGRID_UPLINK_KEY_HEX", up, "ECOGRID_DOWNLINK_KEY_HEX", up))
+                .contains("must differ"), "production rejects uplink key == downlink key");
+        check(probe.apply(Map.of("ECOGRID_MODE", "production", "ECOGRID_API_TOKEN", "short")).contains("at least 24"),
+                "production rejects a short API token");
+        check(probe.apply(Map.of("ECOGRID_MODE", "production", "ECOGRID_UPLINK_KEY_HEX", "00".repeat(32))).contains("not random"),
+                "production rejects an all-zero key");
+        check(probe.apply(Map.of("ECOGRID_UPLINK_KEY_HEX", "xyz")).contains("64 hex digits"), "malformed key fatal even in lab mode");
+        check(probe.apply(Map.of("ECOGRID_MODE", "staging")).contains("must be 'lab' or 'production'"), "unknown ECOGRID_MODE rejected");
+
+        // GatewayMain itself exits 78 (EX_CONFIG) before opening any socket
+        ProcessBuilder pb = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-cp",
+                System.getProperty("java.class.path"), "com.ecogrid.GatewayMain", "--udp-port", "0", "--http-port", "0");
+        pb.environment().keySet().removeIf(k -> k.startsWith("ECOGRID_"));
+        pb.environment().put("ECOGRID_MODE", "production");
+        pb.environment().put("ECOGRID_STATE_DIR", tmp.resolve("gw-prod-fail").toString());
+        pb.redirectErrorStream(true);
+        Process proc = pb.start();
+        String out = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        boolean exited = proc.waitFor(30, java.util.concurrent.TimeUnit.SECONDS);
+        check(exited && proc.exitValue() == com.ecogrid.config.SecurityPolicy.EXIT_CONFIG && out.contains("FATAL"),
+                "GatewayMain in production without secrets exits 78 (EX_CONFIG)");
+        if (!exited) proc.destroyForcibly();
+
+        // PKCS#12 keystore with a localhost certificate, made with the JDK's keytool
+        Path ks = tmp.resolve("noc-tls.p12");
+        String pw = "pw-" + java.util.UUID.randomUUID();
+        Process kt = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "keytool").toString(), "-genkeypair",
+                "-alias", "noc", "-keyalg", "EC", "-groupname", "secp256r1", "-validity", "2", "-storetype", "PKCS12",
+                "-keystore", ks.toString(), "-storepass", pw, "-dname", "CN=localhost,O=EcoGrid Sentinel Lab",
+                "-ext", "SAN=dns:localhost,ip:127.0.0.1").redirectErrorStream(true).start();
+        kt.getInputStream().readAllBytes();
+        check(kt.waitFor(60, java.util.concurrent.TimeUnit.SECONDS) && kt.exitValue() == 0 && Files.size(ks) > 0, "keytool made a PKCS#12 keystore");
+
+        Map<String, String> prodEnv = Map.of("ECOGRID_MODE", "production", "ECOGRID_API_TOKEN", token, "ECOGRID_UPLINK_KEY_HEX", up,
+                "ECOGRID_DOWNLINK_KEY_HEX", dn, "ECOGRID_TLS_KEYSTORE", ks.toString(), "ECOGRID_TLS_PASSWORD", pw);
+        com.ecogrid.config.SecurityPolicy pol = com.ecogrid.config.SecurityPolicy.fromEnv(prodEnv);
+        check(pol.production() && !pol.demoKeys() && pol.tokenRequired(), "production policy accepted with all secrets");
+
+        java.security.KeyStore trust = java.security.KeyStore.getInstance("PKCS12");
+        try (java.io.InputStream in = Files.newInputStream(ks)) {
+            trust.load(in, pw.toCharArray());
+        }
+        javax.net.ssl.TrustManagerFactory tmf = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(trust);
+        javax.net.ssl.SSLContext clientCtx = javax.net.ssl.SSLContext.getInstance("TLS");
+        clientCtx.init(null, tmf.getTrustManagers(), null);
+        HttpClient tls = HttpClient.newBuilder().sslContext(clientCtx).connectTimeout(Duration.ofSeconds(3)).build();
+
+        WireCodec.KeyRing keys = pol.keyRing();
+        GatewayRuntime rt = new GatewayRuntime(new GatewayRuntime.Config(0, "127.0.0.1", 9, tmp.resolve("gw-prod"), false),
+                topo, keys, new InMemoryRepository(topo));
+        rt.start();
+        NocHttpBridge http = new NocHttpBridge(rt, 0, null, pol);
+        http.start();
+        String base = "https://localhost:" + http.port();
+        try {
+            HttpResponse<String> h = get(tls, base + "/api/health");
+            check(http.tls() && h.statusCode() == 200 && h.body().contains("\"tls\":true") && h.body().contains("\"mode\":\"production\""),
+                    "HTTPS /api/health over PKCS#12 TLS (" + h.version() + ")");
+            String chaos = "{\"type\":\"dust\",\"enabled\":false}";
+            HttpResponse<String> r = tls.send(HttpRequest.newBuilder(URI.create(base + "/api/chaos")).timeout(Duration.ofSeconds(5))
+                    .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(chaos)).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            check(r.statusCode() == 401, "POST without X-EcoGrid-Token -> 401");
+            r = tls.send(HttpRequest.newBuilder(URI.create(base + "/api/chaos")).timeout(Duration.ofSeconds(5)).header("X-EcoGrid-Token", token + "x")
+                    .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(chaos)).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            check(r.statusCode() == 401, "POST with a wrong X-EcoGrid-Token -> 401");
+            r = tls.send(HttpRequest.newBuilder(URI.create(base + "/api/reserve")).timeout(Duration.ofSeconds(5)).header("X-EcoGrid-Token", token)
+                    .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString("{\"node\":\"S2\",\"requester_id\":\"UOB-2024-12345\","
+                            + "\"email\":\"lab.user@uobabylon.edu.iq\",\"start_date\":\"" + LocalDate.now().plusDays(3) + "\",\"duration\":1,"
+                            + "\"threshold\":60,\"priority\":\"normal\",\"channels\":[\"dashboard\"]}")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            check(r.statusCode() == 201, "POST with the right X-EcoGrid-Token -> accepted (" + r.statusCode() + ")");
+            boolean plainRefused;
+            try {
+                HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create("http://localhost:" + http.port() + "/api/health"))
+                        .timeout(Duration.ofSeconds(3)).build(), HttpResponse.BodyHandlers.ofString());
+                plainRefused = false;
+            } catch (IOException e) {
+                plainRefused = true;
+            }
+            check(plainRefused, "plain HTTP to the TLS port is refused");
+            boolean untrusted;
+            try {
+                HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(base + "/api/health")).timeout(Duration.ofSeconds(3)).build(),
+                        HttpResponse.BodyHandlers.ofString());
+                untrusted = false;
+            } catch (IOException e) {
+                untrusted = true;
+            }
+            check(untrusted, "client without the CA rejects the certificate (no silent downgrade)");
+        } finally {
+            http.close();
+            rt.close();
+        }
+
+        // per-thread Cipher pool: the same instances serve every frame, and the hot path allocates little
+        javax.crypto.Cipher enc0 = WireCodec.threadEncryptor(), dec0 = WireCodec.threadDecryptor();
+        com.sun.management.ThreadMXBean mx = (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+        byte[] payload = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        for (int i = 0; i < 2000; i++) WireCodec.openWire(keys, WireCodec.fecEncode(WireCodec.sealFrame(keys.uplink(), i % 12, 1, 3, i, 1797379200L + i, payload, 10, 0)));
+        long before = mx.getCurrentThreadAllocatedBytes();
+        int ok = 0;
+        final int n = 20_000;
+        for (int i = 0; i < n; i++) {
+            byte[] w = WireCodec.fecEncode(WireCodec.sealFrame(keys.uplink(), i % 12, 1, 4, i, 1797379200L + i, payload, 10, 0));
+            if (WireCodec.openWire(keys, w).status == WireCodec.Status.OK) ok++;
+        }
+        long perFrame = (mx.getCurrentThreadAllocatedBytes() - before) / n;
+        check(ok == n && WireCodec.threadEncryptor() == enc0 && WireCodec.threadDecryptor() == dec0,
+                "20,000 seal+open round trips reuse one encrypt and one decrypt Cipher per thread");
+        System.out.println("    seal+FEC+open: " + perFrame + " bytes allocated per frame (no Cipher/provider/key-schedule churn)");
+        check(perFrame < 8192, "per-frame allocation bounded (" + perFrame + " B < 8 KiB)");
         endSection(name);
     }
 

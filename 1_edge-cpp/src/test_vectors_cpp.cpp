@@ -176,10 +176,15 @@ int main(int argc, char** argv) {
             same_book &= root["codebook_bit_lengths"].a[s].i() == topology::kHuffmanBitLengths[s];
         check(same_book, "codebook lengths in test_vectors.json == topology_generated.hpp");
         std::printf("  [%s] codec_v1 codebook matches generated header\n", same_book ? "PASS" : "FAIL");
+        bool same_books = root["codebooks"].a.size() == topology::kNumCodebooks;
+        for (std::size_t b = 0; same_books && b < topology::kNumCodebooks; ++b)
+            for (int s = 0; s < NUM_SYMBOLS; ++s)
+                same_books &= root["codebooks"].a[b].a[s].i() == topology::kCodebookBitLengths[b][s];
+        check(same_books, "v2.1 codebooks in test_vectors.json == topology_generated.hpp");
+        std::printf("  [%s] %zu v2.1 codebooks match generated header\n", same_books ? "PASS" : "FAIL", topology::kNumCodebooks);
 
         const auto up = unhex(root["keys"]["uplink_hex"].s), down = unhex(root["keys"]["downlink_hex"].s);
         const KeyRing keys{up.data(), down.data()};
-        HuffmanCodec codec;
 
         // --- frame vectors ----------------------------------------------------------------
         int frame_pass = 0;
@@ -189,11 +194,19 @@ int main(int argc, char** argv) {
             const Json& in = v["input"];
             const Json& ee = v["expected_encode"];
             const bool is_cmd = in["kind"].s == "command";
+            const bool is_diag = in["kind"].s == "diagnostic";
             if (v["encode_check"].b) {
                 uint8_t payload[CIPHER_SLOT] = {0};
                 uint8_t plen = 0;
                 uint8_t flags = static_cast<uint8_t>(in["flags"].i());
-                if (is_cmd) {
+                uint8_t codebook_id = 0;
+                const uint8_t minor = in.has("minor") ? static_cast<uint8_t>(in["minor"].i()) : PROTO_MINOR_V21;
+                if (is_diag) {
+                    const auto msg = unhex(in["message_hex"].s);
+                    const auto frags = diag_payloads(static_cast<uint8_t>(in["diag_id"].i()), std::string(msg.begin(), msg.end()));
+                    std::memcpy(payload, frags.at(0).data(), CIPHER_SLOT);
+                    plen = static_cast<uint8_t>(CIPHER_SLOT);
+                } else if (is_cmd) {
                     const Json& c = in["command"];
                     DownlinkCommand cmd{static_cast<uint8_t>(c["opcode"].i()), static_cast<uint8_t>(c["target_node"].i()),
                                         static_cast<uint16_t>(c["arg_x10"].i()), static_cast<uint8_t>(c["operator_role"].i())};
@@ -204,8 +217,12 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < NUM_FIELDS; ++i) f[i] = static_cast<int16_t>(in["fields"].a[i].i());
                     const bool has_ref = in["reference_fields"].type == Json::ARR;
                     if (has_ref) for (int i = 0; i < NUM_FIELDS; ++i) ref[i] = static_cast<int16_t>(in["reference_fields"].a[i].i());
-                    const Payload p = choose_payload(codec, f, static_cast<uint32_t>(in["seq_nonce"].i()), has_ref ? &ref : nullptr);
+                    const auto sector = topology::kNodes.at(static_cast<std::size_t>(in["node_id"].i())).sector;
+                    const Payload p = choose_payload_v21(profile_codebook(sector), f, static_cast<uint32_t>(in["seq_nonce"].i()),
+                                                         has_ref ? &ref : nullptr);
                     check(p.compressed == ee["compressed"].b, v["id"].s + " compressed flag");
+                    check(p.codebook_id == ee["codebook_id"].i(), v["id"].s + " codebook id");
+                    codebook_id = p.codebook_id;
                     std::memcpy(payload, p.bytes.data(), p.len);
                     plen = p.len;
                     if (p.compressed) flags |= FLAG_COMPRESSED;
@@ -214,7 +231,7 @@ int main(int argc, char** argv) {
                 const uint8_t key_id = static_cast<uint8_t>(in["key_id"].i());
                 const RtuFrame48 fr = seal_frame(keys.get(key_id), static_cast<uint8_t>(in["node_id"].i()), key_id,
                                                  static_cast<uint16_t>(in["boot_epoch"].i()), static_cast<uint32_t>(in["seq_nonce"].i()),
-                                                 static_cast<uint32_t>(in["unix_ts"].i()), payload, plen, flags);
+                                                 static_cast<uint32_t>(in["unix_ts"].i()), payload, plen, flags, codebook_id, minor);
                 check(hex(bytes_of(fr), FRAME_BYTES) == ee["frame48_hex"].s, v["id"].s + " frame48 bytes");
                 const Wire84 w = fec_encode_48_to_84(fr);
                 check(hex(w.data(), WIRE_BYTES) == ee["wire84_hex"].s, v["id"].s + " wire84 bytes");
@@ -232,10 +249,17 @@ int main(int argc, char** argv) {
             if (o.status == OpenStatus::OK) {
                 check(hex(o.payload.data(), o.payload_len) == ed["payload_hex"].s, v["id"].s + " decrypted payload");
                 check(o.flags == ed["flags"].i(), v["id"].s + " flags");
+                check(o.minor == ed["minor"].i() && o.codebook_id == ed["codebook_id"].i(), v["id"].s + " minor version + codebook id");
+                check(is_diag_fragment(o) == ed.has("diag"), v["id"].s + " diagnostic fragment detection");
+                if (ed.has("diag")) {
+                    check((o.payload[1] >> 4) == ed["diag"]["index"].i() && (o.payload[1] & 0x0F) == ed["diag"]["count"].i() &&
+                          o.payload[2] == ed["diag"]["diag_id"].i() && hex(o.payload.data() + 3, DIAG_DATA_BYTES) == ed["diag"]["data_hex"].s,
+                          v["id"].s + " diagnostic fragment fields");
+                }
                 if (ed.has("fields")) {
                     Fields got{};
                     if (o.flags & FLAG_COMPRESSED) {
-                        const auto d = codec.decode(o.payload.data(), o.payload_len);
+                        const auto d = codebook(o.codebook_id).decode(o.payload.data(), o.payload_len);
                         check(d.has_value(), v["id"].s + " Huffman decode");
                         if (d) for (int i = 0; i < NUM_FIELDS; ++i)
                             got[i] = wrap16(static_cast<int>(in["reference_fields"].a[i].i()) + (*d)[i]);
@@ -276,5 +300,5 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "test_vectors_cpp: %s\n", e.what());
         return 2;
     }
-    return (fail == 0 && pass == 10) ? 0 : 1;
+    return (fail == 0 && pass >= 15) ? 0 : 1;
 }

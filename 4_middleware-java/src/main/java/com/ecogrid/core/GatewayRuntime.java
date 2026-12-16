@@ -89,7 +89,13 @@ public final class GatewayRuntime implements AutoCloseable {
         e = (e + 1) & 0xFFFF;
         if (e == 0) e = 1;
         Path tmp = dir.resolve("gateway_epoch.tmp");
-        Files.writeString(tmp, Integer.toString(e), StandardCharsets.US_ASCII);
+        // v2.1: fsync before the atomic rename, so a power cut can never roll the epoch back and reopen a
+        // downlink replay window on the RTU (which rejects every command from an older gateway epoch).
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(tmp, java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) {
+            ch.write(java.nio.ByteBuffer.wrap(Integer.toString(e).getBytes(StandardCharsets.US_ASCII)));
+            ch.force(true);
+        }
         Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         return e;
     }
@@ -388,6 +394,10 @@ public final class GatewayRuntime implements AutoCloseable {
         pipe.put("rateLimitedPerSec", rateLimitedRate);
         pipe.put("measuredBerPercent", Math.round(measuredBer * 10000.0) / 100.0);
         pipe.put("rateLimited", p.rateLimited.get());
+        pipe.put("rateLimitedEndpoint", p.rateLimitedEndpoint.get());
+        pipe.put("rateLimitedSourceIp", p.rateLimitedSourceIp.get());
+        pipe.put("rateLimitedGlobal", p.rateLimitedGlobal.get());
+        pipe.put("nodeRateLimited", p.nodeRateLimited.get());
         pipe.put("malformedLength", p.malformedLength.get());
         pipe.put("fecFramesRepaired", p.fecFramesRepaired.get());
         pipe.put("fecBitsRepaired", p.fecBitsRepaired.get());
@@ -403,6 +413,11 @@ public final class GatewayRuntime implements AutoCloseable {
         pipe.put("meanPayloadBytes", Math.round(100.0 * p.payloadBytes.get() / frames) / 100.0);
         pipe.put("criticalFrames", p.criticalFrames.get());
         pipe.put("entropyAlerts", p.entropyAlerts.get());
+        pipe.put("diagFragments", p.diagFragments.get());
+        pipe.put("diagMessages", p.diagMessages.get());
+        int[] perBook = new int[p.codebookFrames.length];
+        for (int i = 0; i < perBook.length; i++) perBook[i] = (int) Math.min(Integer.MAX_VALUE, p.codebookFrames[i].get());
+        pipe.put("codebookFrames", perBook);
         // RF channel survival = 84 B frames that passed Hamming + CRC-32 / 84 B frames that reached the decoder
         long decoded = p.rxDatagrams.get() - p.rateLimited.get() - p.malformedLength.get();
         pipe.put("frameSurvivalPct", decoded <= 0 ? null : round1(100.0 * (decoded - p.crcRejected.get()) / decoded));
@@ -426,6 +441,7 @@ public final class GatewayRuntime implements AutoCloseable {
         s.put("resilience", res);
         s.put("chaos", chaosView());
         s.put("anomalies", p.anomalies.recent(40));
+        s.put("diagnostics", p.diagnostics.recent(10));
         synchronized (recentCommands) {
             s.put("commands", new ArrayList<>(recentCommands));
         }

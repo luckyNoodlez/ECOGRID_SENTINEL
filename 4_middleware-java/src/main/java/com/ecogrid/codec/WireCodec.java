@@ -10,15 +10,17 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * EcoGrid Sentinel v2.0 wire codec - the Java twin of 1_edge-cpp/include/{rtu_frame,crypto_huffman}.hpp.
+ * EcoGrid Sentinel v2.1 wire codec - the Java twin of 1_edge-cpp/include/{rtu_frame,crypto_huffman}.hpp.
  *
  * <pre>
- * RtuFrame48 (big-endian):  0x00 magic 0x4847 | 0x02 ver_flags | 0x03 node_id | 0x04 boot_epoch(2)
- *   0x06 seq_nonce(4) | 0x0A unix_ts(4) | 0x0E payload_len | 0x0F key_id | 0x10 ciphertext[12]
+ * RtuFrame48 (big-endian):  0x00 magic 0x4847 | 0x02 ver_flags ([3:0] protocol minor 1|2) | 0x03 node_id | 0x04 boot_epoch(2)
+ *   0x06 seq_nonce(4) | 0x0A unix_ts(4) | 0x0E payload_len | 0x0F codebook_id(4b) key_id(4b) | 0x10 ciphertext[12]
  *   0x1C gcm_tag[16] | 0x2C crc32 over [0..43]
  * AAD = bytes [0..15]; 96-bit IV = node_id || key_id || boot_epoch || seq_nonce || unix_ts
- * Uplink order : quantise/delta -> Huffman (or raw) -> 12 B slot -> AES-256-GCM -> CRC-32 -> Hamming(7,4) -> 84 B
- * Receive order: Hamming repair -> CRC-32 -> header sanity -> (anti-replay, PreAuthGuard) -> GCM -> Huffman
+ * Uplink order : quantise/delta -> Huffman (best of codebook 0 / sector profile, or raw) -> 12 B slot -> AES-256-GCM
+ *                -> CRC-32 -> Hamming(7,4) -> 96 x 7 block interleaver -> 84 B
+ * Receive order: de-interleave + Hamming repair -> CRC-32 -> header sanity -> (anti-replay, PreAuthGuard) -> GCM
+ *                -> Huffman (codebook from key_id[7:4]) | diagnostic fragment (minor 2, payload[0] = 0xDF)
  * </pre>
  * Every method is pure and thread-safe; the AES-GCM engine is a per-thread JCE Cipher.
  */
@@ -32,6 +34,13 @@ public final class WireCodec {
     public static final int TAG_BYTES = 16;
     public static final int MAGIC = 0x4847;
     public static final int CODEC_VER_1 = 0x01;
+    /** v2.1 protocol minor: codebook nibble in key_id[7:4] and diagnostic fragments. Receivers accept 1 and 2. */
+    public static final int PROTO_MINOR_V21 = 0x02;
+    public static final int DIAG_MARKER = 0xDF;
+    public static final int DIAG_DATA_BYTES = 9;
+    public static final int DIAG_MAX_FRAGMENTS = 15;
+    /** Block interleaver depth in codewords: 96 = the whole frame, so any burst of up to 96 wire bits is repaired. */
+    public static final int INTERLEAVE_DEPTH = 96;
     public static final int FLAG_COMPRESSED = 0x10;
     public static final int FLAG_CRITICAL = 0x20;
     public static final int FLAG_CMD_FRAME = 0x40;
@@ -87,47 +96,83 @@ public final class WireCodec {
         return fixed | (((cw >> 4) & 1) << 3) | (((cw >> 2) & 1) << 2) | (((cw >> 1) & 1) << 1) | (cw & 1);
     }
 
-    public static byte[] fecEncode(byte[] raw48) {
+    /** Wire bit index of codeword {@code row}, codeword bit {@code col} (0 = p1) for a block interleaver of depth {@code depth}. */
+    public static int interleavePosition(int row, int col, int depth) {
+        return (row / depth) * 7 * depth + col * depth + (row % depth);
+    }
+
+    /** Wire bit index of one codeword bit in the v2.1 layout (tests, vectors). */
+    public static int codewordBit(int row, int col) { return interleavePosition(row, col, INTERLEAVE_DEPTH); }
+
+    public static byte[] fecEncode(byte[] raw48) { return fecEncode(raw48, INTERLEAVE_DEPTH); }
+
+    public static byte[] fecEncode(byte[] raw48, int depth) {
         byte[] out = new byte[WIRE_BYTES];
-        long buf = 0;
-        int cnt = 0, o = 0;
-        for (int i = 0; i < FRAME_BYTES; i++) {
-            for (int nib : new int[] {(raw48[i] >> 4) & 0x0F, raw48[i] & 0x0F}) {
-                buf = (buf << 7) | hammingEncode(nib);
-                cnt += 7;
-                while (cnt >= 8) { cnt -= 8; out[o++] = (byte) (buf >>> cnt); }
+        for (int row = 0; row < 96; row++) {
+            int b = raw48[row >> 1] & 0xFF;
+            int cw = hammingEncode((row & 1) != 0 ? b & 0x0F : b >> 4);
+            for (int col = 0; col < 7; col++) {
+                if (((cw >> (6 - col)) & 1) != 0) {
+                    int t = interleavePosition(row, col, depth);
+                    out[t >> 3] |= (byte) (0x80 >>> (t & 7));
+                }
             }
         }
         return out;
     }
 
-    /** Decodes 84 wire bytes into out48 and returns the number of single-bit repairs (0..96). */
-    public static int fecDecode(byte[] wire84, byte[] out48) {
-        int[] nibbles = new int[96];
-        long buf = 0;
-        int cnt = 0, n = 0, repairs = 0;
-        for (int i = 0; i < WIRE_BYTES; i++) {
-            buf = (buf << 8) | (wire84[i] & 0xFF);
-            cnt += 8;
-            while (cnt >= 7) {
-                cnt -= 7;
-                int r = hammingDecode((int) ((buf >>> cnt) & 0x7F));
-                if ((r & 0x100) != 0) repairs++;
-                nibbles[n++] = r & 0x0F;
+    /** De-interleaves and decodes 84 wire bytes into out48; returns the number of single-bit repairs (0..96). */
+    public static int fecDecode(byte[] wire84, byte[] out48) { return fecDecode(wire84, out48, INTERLEAVE_DEPTH); }
+
+    public static int fecDecode(byte[] wire84, byte[] out48, int depth) {
+        int repairs = 0;
+        for (int row = 0; row < 96; row++) {
+            int cw = 0;
+            for (int col = 0; col < 7; col++) {
+                int t = interleavePosition(row, col, depth);
+                cw = (cw << 1) | ((wire84[t >> 3] >> (7 - (t & 7))) & 1);
             }
+            int r = hammingDecode(cw);
+            if ((r & 0x100) != 0) repairs++;
+            int nib = r & 0x0F;
+            if ((row & 1) != 0) out48[row >> 1] = (byte) ((out48[row >> 1] & 0xF0) | nib);
+            else out48[row >> 1] = (byte) (nib << 4);
         }
-        for (int i = 0; i < FRAME_BYTES; i++) out48[i] = (byte) ((nibbles[2 * i] << 4) | nibbles[2 * i + 1]);
         return repairs;
     }
 
     // ============================================================================== AES-256-GCM
-    private static final ThreadLocal<Cipher> GCM = ThreadLocal.withInitial(() -> {
+    // v2.1 side-channel / GC hygiene: one decrypt Cipher and one encrypt Cipher per worker thread, plus a per-thread
+    // SecretKeySpec cache keyed on the (immutable) key array, so the hot path allocates no Cipher, no provider
+    // lookup and no key schedule per frame. The JCE AES-GCM implementation is table-free on AES-NI hardware.
+    private static final ThreadLocal<Cipher> GCM_DEC = ThreadLocal.withInitial(WireCodec::newGcm);
+    private static final ThreadLocal<Cipher> GCM_ENC = ThreadLocal.withInitial(WireCodec::newGcm);
+    private static final ThreadLocal<Object[]> KEY_CACHE = ThreadLocal.withInitial(() -> new Object[4]);
+
+    private static Cipher newGcm() {
         try {
             return Cipher.getInstance("AES/GCM/NoPadding");
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("AES/GCM not available", e);
         }
-    });
+    }
+
+    /** Two-entry (uplink + downlink) per-thread cache of key specs, by array identity. */
+    private static SecretKeySpec spec(byte[] key) {
+        Object[] c = KEY_CACHE.get();
+        if (c[0] == key) return (SecretKeySpec) c[1];
+        if (c[2] == key) return (SecretKeySpec) c[3];
+        SecretKeySpec s = new SecretKeySpec(key, "AES");
+        c[2] = c[0];
+        c[3] = c[1];
+        c[0] = key;
+        c[1] = s;
+        return s;
+    }
+
+    /** Test hook: the per-thread cipher instances, to prove they are reused across frames. */
+    public static Cipher threadEncryptor() { return GCM_ENC.get(); }
+    public static Cipher threadDecryptor() { return GCM_DEC.get(); }
 
     public static byte[] buildIv(int nodeId, int keyId, int bootEpoch, long seq, long unixTs) {
         byte[] iv = new byte[12];
@@ -140,15 +185,21 @@ public final class WireCodec {
     }
 
     /**
-     * Returns ciphertext || 16-byte tag. A fresh Cipher per seal: the JCE refuses to re-arm a cached GCM encryptor
-     * with the IV it just used, which would break the deterministic golden-vector re-seal (same key, IV and
-     * plaintext give the same bytes, so nothing leaks). IV uniqueness across different plaintexts is guaranteed by
-     * construction instead: node || key || boot_epoch (persisted) || seq || ts never repeats for one key.
+     * Returns ciphertext || 16-byte tag. Uses the thread's pooled encryptor. The JCE refuses to re-arm a GCM encryptor
+     * with the key+IV it used last (a nonce-reuse guard); that only happens when a golden vector is deliberately
+     * re-sealed (same key, IV and plaintext give the same bytes, so nothing leaks), and then a one-off Cipher is used.
+     * IV uniqueness in operation is guaranteed by construction: node || key || boot_epoch (persisted) || seq || ts.
      */
     public static byte[] gcmEncrypt(byte[] key, byte[] iv, byte[] aad, int aadLen, byte[] pt, int ptLen) {
+        GCMParameterSpec ivSpec = new GCMParameterSpec(128, iv);
+        Cipher c = GCM_ENC.get();
         try {
-            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-            c.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
+            try {
+                c.init(Cipher.ENCRYPT_MODE, spec(key), ivSpec);
+            } catch (java.security.InvalidAlgorithmParameterException reuse) {
+                c = newGcm();
+                c.init(Cipher.ENCRYPT_MODE, spec(key), ivSpec);
+            }
             c.updateAAD(aad, 0, aadLen);
             return c.doFinal(pt, 0, ptLen);
         } catch (GeneralSecurityException e) {
@@ -159,8 +210,8 @@ public final class WireCodec {
     /** Returns the plaintext or null when the tag does not verify. */
     public static byte[] gcmDecrypt(byte[] key, byte[] iv, byte[] aad, int aadLen, byte[] ctAndTag, int off, int len) {
         try {
-            Cipher c = GCM.get();
-            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
+            Cipher c = GCM_DEC.get();
+            c.init(Cipher.DECRYPT_MODE, spec(key), new GCMParameterSpec(128, iv));
             c.updateAAD(aad, 0, aadLen);
             return c.doFinal(ctAndTag, off, len);
         } catch (AEADBadTagException e) {
@@ -171,32 +222,61 @@ public final class WireCodec {
     }
 
     // ============================================================================== canonical Huffman
+    /** v2.1 codebooks by id (key_id[7:4]): 0 = codec_v1, 1..3 = trained sector profiles (Codebooks.java, generated). */
+    private static final int[][] BOOK_LENGTHS = new int[Codebooks.COUNT][];
+    private static final int[][] BOOK_CODES = new int[Codebooks.COUNT][];
     private static final int[] LENGTHS = CodebookV1.BIT_LENGTHS.clone();
-    private static final int[] CODES = new int[NUM_SYMBOLS];
 
     static {
+        for (int b = 0; b < Codebooks.COUNT; b++) {
+            int[] len = b == 0 ? LENGTHS : Codebooks.BIT_LENGTHS[b].clone();
+            BOOK_LENGTHS[b] = len;
+            BOOK_CODES[b] = canonicalCodes(len);
+        }
+    }
+
+    private static int[] canonicalCodes(int[] lengths) {
+        int[] codes = new int[NUM_SYMBOLS];
         Integer[] order = new Integer[NUM_SYMBOLS];
         for (int i = 0; i < NUM_SYMBOLS; i++) order[i] = i;
-        Arrays.sort(order, (a, b) -> LENGTHS[a] != LENGTHS[b] ? Integer.compare(LENGTHS[a], LENGTHS[b]) : Integer.compare(a, b));
-        int code = 0, prev = LENGTHS[order[0]];
+        Arrays.sort(order, (a, b) -> lengths[a] != lengths[b] ? Integer.compare(lengths[a], lengths[b]) : Integer.compare(a, b));
+        int code = 0, prev = lengths[order[0]];
         for (int i = 0; i < NUM_SYMBOLS; i++) {
             int s = order[i];
-            if (i > 0) code = (code + 1) << (LENGTHS[s] - prev);
-            prev = LENGTHS[s];
-            CODES[s] = code;
+            if (i > 0) code = (code + 1) << (lengths[s] - prev);
+            prev = lengths[s];
+            codes[s] = code;
         }
+        return codes;
+    }
+
+    public static int numCodebooks() { return Codebooks.COUNT; }
+
+    public static int[] codebookLengths(int book) { return BOOK_LENGTHS[book].clone(); }
+
+    /** Profile codebook of a sector name (SOLAR_BANK, BATTERY_VAULT, FILTRATION_BAY). */
+    public static int profileCodebook(String sector) {
+        return switch (sector) {
+            case "SOLAR_BANK" -> Codebooks.PROFILE[0];
+            case "BATTERY_VAULT" -> Codebooks.PROFILE[1];
+            case "FILTRATION_BAY" -> Codebooks.PROFILE[2];
+            default -> 0;
+        };
     }
 
     public static int[] codebookLengths() { return LENGTHS.clone(); }
 
     public static int wrap16(int v) { return (short) (v & 0xFFFF); }
 
-    public static byte[] huffmanEncode(int[] deltas) {
+    public static byte[] huffmanEncode(int[] deltas) { return huffmanEncode(0, deltas); }
+
+    public static byte[] huffmanEncode(int book, int[] deltas) {
+        int[] lengths = BOOK_LENGTHS[book], codes = BOOK_CODES[book];
         byte[] out = new byte[32];
         int bit = 0;
         for (int d : deltas) {
             int sym = (d >= DELTA_MIN && d <= DELTA_MAX) ? d - DELTA_MIN : ESC_SYMBOL;
-            bit = put(out, bit, CODES[sym], LENGTHS[sym]);
+            bit = put(out, bit, codes[sym], lengths[sym]);
             if (sym == ESC_SYMBOL) bit = put(out, bit, d & 0xFFFF, 16);
         }
         return Arrays.copyOf(out, (bit + 7) / 8);
@@ -210,7 +290,11 @@ public final class WireCodec {
     }
 
     /** Decodes exactly 5 deltas; null on an invalid or truncated code. */
-    public static int[] huffmanDecode(byte[] data, int len) {
+    public static int[] huffmanDecode(byte[] data, int len) { return huffmanDecode(0, data, len); }
+
+    public static int[] huffmanDecode(int book, byte[] data, int len) {
+        if (book < 0 || book >= Codebooks.COUNT) return null;
+        int[] lengths = BOOK_LENGTHS[book], codes = BOOK_CODES[book];
         int[] out = new int[NUM_FIELDS];
         int pos = 0, total = len * 8;
         for (int f = 0; f < NUM_FIELDS; f++) {
@@ -220,7 +304,7 @@ public final class WireCodec {
                 code = (code << 1) | ((data[pos >> 3] >> (7 - (pos & 7))) & 1);
                 pos++;
                 for (int s = 0; s < NUM_SYMBOLS; s++) {
-                    if (LENGTHS[s] == ln && CODES[s] == code) { found = s; break; }
+                    if (lengths[s] == ln && codes[s] == code) { found = s; break; }
                 }
             }
             if (found < 0) return null;
@@ -237,7 +321,9 @@ public final class WireCodec {
     }
 
     // ============================================================================== payload selection
-    public record Payload(byte[] bytes, int len, boolean compressed) { }
+    public record Payload(byte[] bytes, int len, boolean compressed, int codebookId) {
+        public Payload(byte[] bytes, int len, boolean compressed) { this(bytes, len, compressed, 0); }
+    }
 
     public static byte[] rawPayload(int[] fields) {
         byte[] b = new byte[RAW_PAYLOAD_BYTES];
@@ -263,18 +349,59 @@ public final class WireCodec {
         return new Payload(coded, coded.length, true);
     }
 
+    /**
+     * v2.1 encoder: codes the deltas with codebook 0 and with the sector's profile codebook and keeps the shorter
+     * code (ties go to the lower id); raw on key slots, when over 12 B, or when not smaller than raw.
+     */
+    public static Payload choosePayloadV21(int profileBook, int[] fields, long seq, int[] reference) {
+        if (seq % KEYFRAME_INTERVAL == 0 || reference == null) return new Payload(rawPayload(fields), RAW_PAYLOAD_BYTES, false);
+        int[] deltas = new int[NUM_FIELDS];
+        for (int i = 0; i < NUM_FIELDS; i++) deltas[i] = wrap16(fields[i] - reference[i]);
+        byte[] best = huffmanEncode(0, deltas);
+        int bestId = 0;
+        if (profileBook > 0 && profileBook < Codebooks.COUNT) {
+            byte[] alt = huffmanEncode(profileBook, deltas);
+            if (alt.length < best.length) { best = alt; bestId = profileBook; }
+        }
+        if (best.length > CIPHER_SLOT || best.length >= RAW_PAYLOAD_BYTES) {
+            return new Payload(rawPayload(fields), RAW_PAYLOAD_BYTES, false);
+        }
+        return new Payload(best, best.length, true, bestId);
+    }
+
+    /** Splits a diagnostic message (1..135 bytes) into 12-byte fragment payloads [0xDF, idx<<4|count, id, 9 data]. */
+    public static java.util.List<byte[]> diagPayloads(int diagId, byte[] message) {
+        java.util.List<byte[]> out = new java.util.ArrayList<>();
+        int n = Math.min(message.length, DIAG_DATA_BYTES * DIAG_MAX_FRAGMENTS);
+        int count = (n + DIAG_DATA_BYTES - 1) / DIAG_DATA_BYTES;
+        for (int i = 0; i < count; i++) {
+            byte[] p = new byte[CIPHER_SLOT];
+            p[0] = (byte) DIAG_MARKER;
+            p[1] = (byte) ((i << 4) | count);
+            p[2] = (byte) diagId;
+            System.arraycopy(message, i * DIAG_DATA_BYTES, p, 3, Math.min(DIAG_DATA_BYTES, n - i * DIAG_DATA_BYTES));
+            out.add(p);
+        }
+        return out;
+    }
+
     // ============================================================================== seal / open
     public static byte[] sealFrame(byte[] key, int nodeId, int keyId, int bootEpoch, long seq, long unixTs,
                                    byte[] payload, int payloadLen, int flags) {
+        return sealFrame(key, nodeId, keyId, bootEpoch, seq, unixTs, payload, payloadLen, flags, 0, PROTO_MINOR_V21);
+    }
+
+    public static byte[] sealFrame(byte[] key, int nodeId, int keyId, int bootEpoch, long seq, long unixTs,
+                                   byte[] payload, int payloadLen, int flags, int codebookId, int minor) {
         byte[] f = new byte[FRAME_BYTES];
         put16(f, 0, MAGIC);
-        f[2] = (byte) (CODEC_VER_1 | (flags & 0xF0));
+        f[2] = (byte) ((minor & 0x0F) | (flags & 0xF0));
         f[3] = (byte) nodeId;
         put16(f, 4, bootEpoch);
         put32(f, 6, seq);
         put32(f, 10, unixTs);
         f[14] = (byte) payloadLen;
-        f[15] = (byte) keyId;
+        f[15] = (byte) ((codebookId << 4) | (keyId & 0x0F));
         byte[] padded = new byte[CIPHER_SLOT];
         System.arraycopy(payload, 0, padded, 0, payloadLen);
         byte[] ct = gcmEncrypt(key, buildIv(nodeId, keyId, bootEpoch, seq, unixTs), f, AAD_BYTES, padded, CIPHER_SLOT);
@@ -292,6 +419,8 @@ public final class WireCodec {
         public int flags;
         public int nodeId;
         public int keyId;
+        public int minor;
+        public int codebookId;
         public int bootEpoch;
         public long seq;
         public long unixTs;
@@ -302,6 +431,13 @@ public final class WireCodec {
         public boolean isCommand() { return (flags & FLAG_CMD_FRAME) != 0; }
         public boolean isCritical() { return (flags & FLAG_CRITICAL) != 0; }
         public boolean isCompressed() { return (flags & FLAG_COMPRESSED) != 0; }
+
+        /** v2.1 diagnostic fragment: minor 2, neither COMPRESSED nor CMD, 12 B payload starting 0xDF, idx < count. */
+        public boolean isDiagFragment() {
+            if (status != Status.OK || payload == null || minor < PROTO_MINOR_V21 || (flags & (FLAG_COMPRESSED | FLAG_CMD_FRAME)) != 0) return false;
+            int idx = (payload[1] >> 4) & 0x0F, cnt = payload[1] & 0x0F;
+            return payloadLen == CIPHER_SLOT && (payload[0] & 0xFF) == DIAG_MARKER && cnt != 0 && idx < cnt;
+        }
     }
 
     /** Stage 2a: Hamming repair, CRC-32 and header sanity. No key material touched yet. */
@@ -328,8 +464,13 @@ public final class WireCodec {
         r.seq = be32(f, 6);
         r.unixTs = be32(f, 10);
         r.payloadLen = f[14] & 0xFF;
-        r.keyId = f[15] & 0xFF;
-        if ((f[2] & 0x0F) != CODEC_VER_1 || r.nodeId > MAX_NODE_ID || r.payloadLen < 1 || r.payloadLen > CIPHER_SLOT
+        r.keyId = f[15] & 0x0F;
+        r.codebookId = (f[15] >> 4) & 0x0F;
+        r.minor = f[2] & 0x0F;
+        boolean minorOk = r.minor == CODEC_VER_1 || r.minor == PROTO_MINOR_V21;
+        boolean bookOk = r.codebookId < Codebooks.COUNT
+                && (r.codebookId == 0 || (r.minor >= PROTO_MINOR_V21 && (r.flags & FLAG_COMPRESSED) != 0));
+        if (!minorOk || !bookOk || r.nodeId > MAX_NODE_ID || r.payloadLen < 1 || r.payloadLen > CIPHER_SLOT
                 || (r.keyId != KEY_ID_UPLINK && r.keyId != KEY_ID_DOWNLINK)) {
             r.status = Status.INVALID_HEADER_FIELDS;
             return r;
@@ -368,7 +509,12 @@ public final class WireCodec {
     /** Key from a 64-hex-digit environment variable, else the documented demo key. */
     public static byte[] keyFromEnv(String var, boolean uplink) {
         String v = System.getenv(var);
-        if (v == null || v.isBlank()) return demoKey(uplink);
+        if (v == null || v.isBlank()) {
+            String mode = System.getenv("ECOGRID_MODE");
+            if (mode != null && mode.trim().toLowerCase(java.util.Locale.ROOT).startsWith("prod"))
+                throw new IllegalStateException(var + " is required in production mode (demo keys disabled)");
+            return demoKey(uplink);
+        }
         if (!v.matches("[0-9a-fA-F]{64}")) throw new IllegalArgumentException(var + " must be 64 hex digits");
         byte[] k = new byte[32];
         for (int i = 0; i < 32; i++) k[i] = (byte) Integer.parseInt(v.substring(2 * i, 2 * i + 2), 16);

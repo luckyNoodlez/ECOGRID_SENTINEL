@@ -26,7 +26,7 @@
   // ------------------------------------------------------------------------------------------ constants
   var C = {
     FRAME_BYTES: 48, WIRE_BYTES: 84, AAD_BYTES: 16, CIPHER_SLOT: 12, TAG_BYTES: 16,
-    MAGIC: 0x4847, CODEC_VER: 0x01,
+    MAGIC: 0x4847, CODEC_VER: 0x01, PROTO_MINOR_V21: 0x02, DIAG_MARKER: 0xDF, DIAG_DATA_BYTES: 9, INTERLEAVE_DEPTH: 96,
     FLAG_COMPRESSED: 0x10, FLAG_CRITICAL: 0x20, FLAG_CMD_FRAME: 0x40, FLAG_INTERLOCK: 0x80,
     KEY_UPLINK: 1, KEY_DOWNLINK: 2, MAX_NODE_ID: 11, NUM_FIELDS: 5, RAW_PAYLOAD: 10,
     KEYFRAME_INTERVAL: (CODEBOOK && CODEBOOK.keyframeInterval) || 8,
@@ -76,6 +76,10 @@
     }
     return t;
   })();
+  /**
+   * IEEE 802.3 CRC-32 (reflected, poly 0xEDB88320), as in rtu_frame.hpp and WireCodec.java.
+   * @param {Uint8Array} b @param {number} [off] @param {number} [len] @returns {number} unsigned 32-bit CRC
+   */
   function crc32(b, off, len) {
     var c = 0xFFFFFFFF;
     for (var i = off; i < off + len; i++) c = CRC_TABLE[(c ^ b[i]) & 0xFF] ^ (c >>> 8);
@@ -84,11 +88,13 @@
 
   // ------------------------------------------------------------------------------------------ Hamming(7,4)
   // codeword bits [p1 p2 d3 p4 d2 d1 d0] = bit6..bit0
+  /** @param {number} n data nibble 0..15 @returns {number} 7-bit codeword */
   function hammingEncode(n) {
     var d3 = (n >> 3) & 1, d2 = (n >> 2) & 1, d1 = (n >> 1) & 1, d0 = n & 1;
     var p1 = d3 ^ d2 ^ d0, p2 = d3 ^ d1 ^ d0, p4 = d2 ^ d1 ^ d0;
     return (p1 << 6) | (p2 << 5) | (d3 << 4) | (p4 << 3) | (d2 << 2) | (d1 << 1) | d0;
   }
+  /** @param {number} cw 7-bit codeword (may carry one bit error) @returns {number} data nibble in bits 0..3, 0x100 set when a bit was corrected */
   function hammingDecode(cw) {
     var s1 = ((cw >> 6) ^ (cw >> 4) ^ (cw >> 2) ^ cw) & 1;
     var s2 = ((cw >> 5) ^ (cw >> 4) ^ (cw >> 1) ^ cw) & 1;
@@ -97,31 +103,46 @@
     if (syn !== 0) { cw ^= 1 << (7 - syn); fixed = 0x100; }
     return fixed | (((cw >> 4) & 1) << 3) | (((cw >> 2) & 1) << 2) | (((cw >> 1) & 1) << 1) | (cw & 1);
   }
-  function fecEncode(raw48) {
-    var out = new Uint8Array(C.WIRE_BYTES), buf = 0, cnt = 0, o = 0;
-    for (var i = 0; i < C.FRAME_BYTES; i++) {
-      var nibs = [(raw48[i] >> 4) & 0x0F, raw48[i] & 0x0F];
-      for (var k = 0; k < 2; k++) {
-        buf = ((buf << 7) | hammingEncode(nibs[k])) & 0x7FFF;   // never more than 14 live bits
-        cnt += 7;
-        while (cnt >= 8) { cnt -= 8; out[o++] = (buf >>> cnt) & 0xFF; }
+  /**
+   * Wire bit of codeword row, codeword bit col (0 = p1) for a block interleaver of `depth` codewords (v2.1: 96).
+   * @param {number} row @param {number} col @param {number} depth @returns {number}
+   */
+  function interleavePosition(row, col, depth) {
+    return Math.floor(row / depth) * 7 * depth + col * depth + (row % depth);
+  }
+  /**
+   * 48 B frame -> 96 Hamming(7,4) codewords, block-interleaved into the 84 B wire frame.
+   * @param {Uint8Array} raw48 @param {number} [depth] interleaver depth (default C.INTERLEAVE_DEPTH) @returns {Uint8Array}
+   */
+  function fecEncode(raw48, depth) {
+    depth = depth || C.INTERLEAVE_DEPTH;
+    var out = new Uint8Array(C.WIRE_BYTES);
+    for (var row = 0; row < 96; row++) {
+      var b = raw48[row >> 1], cw = hammingEncode(row & 1 ? b & 0x0F : (b >> 4) & 0x0F);
+      for (var col = 0; col < 7; col++) {
+        if ((cw >> (6 - col)) & 1) { var t = interleavePosition(row, col, depth); out[t >> 3] |= 0x80 >>> (t & 7); }
       }
     }
     return out;
   }
-  function fecDecode(wire84, out48) {
-    var nibbles = new Array(96), buf = 0, cnt = 0, n = 0, repairs = 0;
-    for (var i = 0; i < C.WIRE_BYTES; i++) {
-      buf = ((buf << 8) | wire84[i]) & 0x7FFF;
-      cnt += 8;
-      while (cnt >= 7) {
-        cnt -= 7;
-        var r = hammingDecode((buf >>> cnt) & 0x7F);
-        if (r & 0x100) repairs++;
-        nibbles[n++] = r & 0x0F;
+  /**
+   * De-interleave and Hamming-repair an 84 B wire frame into out48.
+   * @param {Uint8Array} wire84 @param {Uint8Array} out48 @param {number} [depth] @returns {number} bits corrected
+   */
+  function fecDecode(wire84, out48, depth) {
+    depth = depth || C.INTERLEAVE_DEPTH;
+    var repairs = 0;
+    for (var row = 0; row < 96; row++) {
+      var cw = 0;
+      for (var col = 0; col < 7; col++) {
+        var t = interleavePosition(row, col, depth);
+        cw = (cw << 1) | ((wire84[t >> 3] >> (7 - (t & 7))) & 1);
       }
+      var r = hammingDecode(cw);
+      if (r & 0x100) repairs++;
+      if (row & 1) out48[row >> 1] = (out48[row >> 1] & 0xF0) | (r & 0x0F);
+      else out48[row >> 1] = (r & 0x0F) << 4;
     }
-    for (var j = 0; j < C.FRAME_BYTES; j++) out48[j] = (nibbles[2 * j] << 4) | nibbles[2 * j + 1];
     return repairs;
   }
 
@@ -236,7 +257,10 @@
     for (var i = 0; i < 16; i++) s[i] ^= ekj0[i];
     return s;
   }
-  /** AES-256-GCM with a 96-bit IV; returns ciphertext || 16-byte tag. */
+  /**
+   * AES-256-GCM with a 96-bit IV; returns ciphertext || 16-byte tag.
+   * @param {Uint8Array} key 32 B @param {Uint8Array} iv 12 B @param {Uint8Array} aad @param {Uint8Array} pt @returns {Uint8Array}
+   */
   function gcmEncrypt(key, iv, aad, pt) {
     var ctx = gcmContext(key), ct = gctr(ctx.rk, iv, pt), tag = tagFor(ctx, iv, aad, ct);
     var out = new Uint8Array(ct.length + 16);
@@ -244,12 +268,19 @@
     out.set(tag, ct.length);
     return out;
   }
-  /** Returns the plaintext, or null when the tag does not verify (constant-time compare). */
+  /**
+   * Returns the plaintext, or null when the tag does not verify (constant-time compare).
+   * @param {Uint8Array} key @param {Uint8Array} iv @param {Uint8Array} aad @param {Uint8Array} ctTag @returns {Uint8Array|null}
+   */
   function gcmDecrypt(key, iv, aad, ctTag) {
     var ctx = gcmContext(key), ct = ctTag.subarray(0, ctTag.length - 16), tag = tagFor(ctx, iv, aad, ct), diff = 0;
     for (var i = 0; i < 16; i++) diff |= tag[i] ^ ctTag[ctTag.length - 16 + i];
     return diff === 0 ? gctr(ctx.rk, iv, ct) : null;
   }
+  /**
+   * 96-bit GCM IV rebuilt from the AAD: node(1) | key_id(1) | boot_epoch(2) | seq(4) | unix_ts(4).
+   * @param {number} node @param {number} keyId @param {number} epoch @param {number} seq @param {number} ts @returns {Uint8Array}
+   */
   function buildIv(node, keyId, epoch, seq, ts) {
     var iv = new Uint8Array(12);
     iv[0] = node; iv[1] = keyId; put16(iv, 2, epoch); put32(iv, 4, seq); put32(iv, 8, ts);
@@ -258,32 +289,40 @@
 
   // ------------------------------------------------------------------------------------------ canonical Huffman
   var LENGTHS = (CODEBOOK && CODEBOOK.bitLengths) || [9, 9, 9, 9, 9, 9, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 3, 3, 4, 5, 6, 7, 7, 8, 9, 9, 9, 9, 9, 9, 9, 5];
-  var CODES = (function () {
+  function canonicalCodes(lengths) {
     var order = [], codes = new Array(C.NUM_SYMBOLS), i;
     for (i = 0; i < C.NUM_SYMBOLS; i++) order.push(i);
-    order.sort(function (a, b) { return LENGTHS[a] !== LENGTHS[b] ? LENGTHS[a] - LENGTHS[b] : a - b; });
-    var code = 0, prev = LENGTHS[order[0]];
+    order.sort(function (a, b) { return lengths[a] !== lengths[b] ? lengths[a] - lengths[b] : a - b; });
+    var code = 0, prev = lengths[order[0]];
     for (i = 0; i < C.NUM_SYMBOLS; i++) {
       var s = order[i];
-      if (i > 0) code = (code + 1) << (LENGTHS[s] - prev);
-      prev = LENGTHS[s];
+      if (i > 0) code = (code + 1) << (lengths[s] - prev);
+      prev = lengths[s];
       codes[s] = code;
     }
     return codes;
-  })();
-  function huffmanEncode(deltas) {
-    var out = new Uint8Array(32), bit = 0;
+  }
+  var CODES = canonicalCodes(LENGTHS);
+  /** v2.1 codebooks by id (key_id[7:4]): 0 = codec_v1, 1..3 = trained sector profiles. */
+  var BOOKS = ((CODEBOOK && CODEBOOK.books) || [LENGTHS]).map(function (len, i) {
+    return i === 0 ? { lengths: LENGTHS, codes: CODES } : { lengths: len.slice(), codes: canonicalCodes(len) };
+  });
+  var PROFILE = (CODEBOOK && CODEBOOK.profile) || { SOLAR_BANK: 0, BATTERY_VAULT: 0, FILTRATION_BAY: 0 };
+  function huffmanEncode(deltas, book) {
+    var bk = BOOKS[book || 0], out = new Uint8Array(32), bit = 0;
     function put(value, n) {
       for (var i = n - 1; i >= 0; i--, bit++) if ((value >> i) & 1) out[bit >> 3] |= 0x80 >>> (bit & 7);
     }
     for (var f = 0; f < deltas.length; f++) {
       var d = deltas[f], sym = d >= C.DELTA_MIN && d <= C.DELTA_MAX ? d - C.DELTA_MIN : C.ESC;
-      put(CODES[sym], LENGTHS[sym]);
+      put(bk.codes[sym], bk.lengths[sym]);
       if (sym === C.ESC) put(d & 0xFFFF, 16);
     }
     return out.slice(0, (bit + 7) >> 3);
   }
-  function huffmanDecode(data, len) {
+  function huffmanDecode(data, len, book) {
+    var bk = BOOKS[book || 0];
+    if (!bk) return null;
     var out = [], pos = 0, total = len * 8;
     for (var f = 0; f < C.NUM_FIELDS; f++) {
       var code = 0, found = -1;
@@ -291,7 +330,7 @@
         if (pos >= total) return null;
         code = (code << 1) | ((data[pos >> 3] >> (7 - (pos & 7))) & 1);
         pos++;
-        for (var s = 0; s < C.NUM_SYMBOLS; s++) if (LENGTHS[s] === ln && CODES[s] === code) { found = s; break; }
+        for (var s = 0; s < C.NUM_SYMBOLS; s++) if (bk.lengths[s] === ln && bk.codes[s] === code) { found = s; break; }
       }
       if (found < 0) return null;
       if (found === C.ESC) {
@@ -322,20 +361,49 @@
     for (var i = 0; i < C.NUM_FIELDS; i++) deltas.push(wrap16(fields[i] - ref[i]));
     var coded = huffmanEncode(deltas);
     if (coded.length > C.CIPHER_SLOT || coded.length >= C.RAW_PAYLOAD) return { bytes: rawPayload(fields), len: C.RAW_PAYLOAD, compressed: false };
-    return { bytes: coded, len: coded.length, compressed: true };
+    return { bytes: coded, len: coded.length, compressed: true, codebookId: 0 };
+  }
+  /** v2.1: best of codebook 0 and the sector's profile codebook (ties -> lower id); raw on key slots / no gain. */
+  function choosePayloadV21(profileBook, fields, seq, ref) {
+    if (seq % C.KEYFRAME_INTERVAL === 0 || !ref) return { bytes: rawPayload(fields), len: C.RAW_PAYLOAD, compressed: false, codebookId: 0 };
+    var deltas = [];
+    for (var i = 0; i < C.NUM_FIELDS; i++) deltas.push(wrap16(fields[i] - ref[i]));
+    var best = huffmanEncode(deltas, 0), bestId = 0;
+    if (profileBook > 0 && profileBook < BOOKS.length) {
+      var alt = huffmanEncode(deltas, profileBook);
+      if (alt.length < best.length) { best = alt; bestId = profileBook; }
+    }
+    if (best.length > C.CIPHER_SLOT || best.length >= C.RAW_PAYLOAD) return { bytes: rawPayload(fields), len: C.RAW_PAYLOAD, compressed: false, codebookId: 0 };
+    return { bytes: best, len: best.length, compressed: true, codebookId: bestId };
+  }
+  /** v2.1: 12-byte diagnostic fragment payloads [0xDF, idx<<4|count, id, 9 data bytes]. */
+  function diagPayloads(diagId, message) {
+    var n = Math.min(message.length, C.DIAG_DATA_BYTES * 15), count = Math.ceil(n / C.DIAG_DATA_BYTES), out = [];
+    for (var i = 0; i < count; i++) {
+      var p = new Uint8Array(C.CIPHER_SLOT);
+      p[0] = C.DIAG_MARKER; p[1] = (i << 4) | count; p[2] = diagId & 0xFF;
+      for (var j = 0; j < C.DIAG_DATA_BYTES && i * C.DIAG_DATA_BYTES + j < n; j++) p[3 + j] = message[i * C.DIAG_DATA_BYTES + j];
+      out.push(p);
+    }
+    return out;
+  }
+  function isDiagFragment(o) {
+    if (o.status !== "OK" || !o.payload || o.minor < C.PROTO_MINOR_V21 || (o.flags & (C.FLAG_COMPRESSED | C.FLAG_CMD_FRAME))) return false;
+    var idx = o.payload[1] >> 4, cnt = o.payload[1] & 0x0F;
+    return o.payloadLen === C.CIPHER_SLOT && o.payload[0] === C.DIAG_MARKER && cnt !== 0 && idx < cnt;
   }
 
   // ------------------------------------------------------------------------------------------ seal / open
-  function sealFrame(key, node, keyId, epoch, seq, ts, payload, len, flags) {
+  function sealFrame(key, node, keyId, epoch, seq, ts, payload, len, flags, codebookId, minor) {
     var f = new Uint8Array(C.FRAME_BYTES);
     put16(f, 0, C.MAGIC);
-    f[2] = C.CODEC_VER | (flags & 0xF0);
+    f[2] = ((minor === undefined ? C.PROTO_MINOR_V21 : minor) & 0x0F) | (flags & 0xF0);
     f[3] = node;
     put16(f, 4, epoch);
     put32(f, 6, seq);
     put32(f, 10, ts);
     f[14] = len;
-    f[15] = keyId;
+    f[15] = (((codebookId || 0) & 0x0F) << 4) | (keyId & 0x0F);
     var slot = new Uint8Array(C.CIPHER_SLOT);
     slot.set(payload.subarray ? payload.subarray(0, len) : payload.slice(0, len));
     var ct = gcmEncrypt(key, buildIv(node, keyId, epoch, seq, ts), f.subarray(0, 16), slot);
@@ -348,8 +416,10 @@
     if (crc32(f, 0, 44) !== be32(f, 44)) { r.status = "CRC32_MISMATCH"; return r; }
     if (be16(f, 0) !== C.MAGIC) { r.status = "INVALID_MAGIC"; return r; }
     r.flags = f[2] & 0xF0; r.nodeId = f[3]; r.bootEpoch = be16(f, 4); r.seq = be32(f, 6); r.unixTs = be32(f, 10);
-    r.payloadLen = f[14]; r.keyId = f[15];
-    if ((f[2] & 0x0F) !== C.CODEC_VER || r.nodeId > C.MAX_NODE_ID || r.payloadLen < 1 || r.payloadLen > C.CIPHER_SLOT ||
+    r.payloadLen = f[14]; r.keyId = f[15] & 0x0F; r.codebookId = f[15] >> 4; r.minor = f[2] & 0x0F;
+    var minorOk = r.minor === C.CODEC_VER || r.minor === C.PROTO_MINOR_V21;
+    var bookOk = r.codebookId < BOOKS.length && (r.codebookId === 0 || (r.minor >= C.PROTO_MINOR_V21 && (r.flags & C.FLAG_COMPRESSED)));
+    if (!minorOk || !bookOk || r.nodeId > C.MAX_NODE_ID || r.payloadLen < 1 || r.payloadLen > C.CIPHER_SLOT ||
         (r.keyId !== C.KEY_UPLINK && r.keyId !== C.KEY_DOWNLINK)) { r.status = "INVALID_HEADER_FIELDS"; return r; }
     r.status = "OK";
     return r;
@@ -367,9 +437,17 @@
     r.payload = pt;
     return r;
   }
+  /**
+   * Gateway receive path for one 84 B wire frame: FEC repair, CRC-32, header checks, GCM verify, payload decode.
+   * @param {{uplink: Uint8Array, downlink: Uint8Array}} keys @param {Uint8Array} wire84
+   */
   function openWire(keys, wire84) { return decrypt(unwrap(wire84), keys); }
 
-  /** Inject independent bit errors with probability ber into a copy of the wire frame; returns {wire, flipped}. */
+  /**
+   * Inject independent bit errors with probability ber into a copy of the wire frame.
+   * @param {Uint8Array} wire @param {number} ber 0..1 @param {function(): number} rand uniform [0,1)
+   * @returns {{wire: Uint8Array, flipped: number}}
+   */
   function injectNoise(wire, ber, rand) {
     var out = new Uint8Array(wire), flipped = 0;
     if (ber <= 0) return { wire: out, flipped: 0 };
@@ -386,6 +464,10 @@
 
   // ------------------------------------------------------------------------------------------ entropy
   function entropySymbol(delta) { return (((delta + 32) % C.BINS) + C.BINS) % C.BINS; }
+  /**
+   * Miller-Madow entropy verdict for a window of n samples (thresholds 0.35 / 1.40-3.20 / 5.00 bits).
+   * @param {number} hmm corrected entropy in bits @param {number} n samples in the window @returns {string}
+   */
   function classify(hmm, n) {
     if (n < C.MIN_SAMPLES) return "WARMUP";
     if (hmm < C.H_STUCK) return "ANOMALY_STUCK_REPLAY";
@@ -419,7 +501,12 @@
   };
 
   // ------------------------------------------------------------------------------------------ Edge SIS
-  /** Same interlock logic as the C++ RTU (authoritative) and the Java mirror. Returns the verdict name. */
+  /**
+   * Same interlock logic as the C++ RTU (authoritative) and the Java mirror. Returns the verdict name.
+   * @param {{opcode: number, target: number, argX10: number, role: number}} cmd
+   * @param {boolean} locked @param {boolean} maintenance @param {number} tempC @param {string} sector
+   * @param {number} minSocPct @param {number} maxTempC @returns {string}
+   */
   function evaluateEdgeSis(cmd, locked, maintenance, tempC, sector, minSocPct, maxTempC) {
     var actuation = cmd.opcode >= C.OP_SET_STATE && cmd.opcode <= C.OP_ALLOCATE_LOAD;
     if (!actuation) return cmd.role >= C.ROLE_ADMIN ? SIS[0] : SIS[4];
@@ -450,7 +537,11 @@
    * bookings = existing receipts [{node, start_date, threshold, status}]. Throws {code, httpStatus, message}.
    */
   function checkReservation(req, bookings, runtimeNode) {
-    function fail(code, status, msg) { var e = new Error(msg); e.code = code; e.httpStatus = status; throw e; }
+    /** @param {string} code @param {number} status @param {string} msg @returns {never} */
+    function fail(code, status, msg) {
+      var e = /** @type {Error & {code: string, httpStatus: number}} */ (new Error(msg));
+      e.code = code; e.httpStatus = status; throw e;
+    }
     if (!REQUESTER_RE.test(req.requester_id || "")) fail("EG422", 422, "requester ID must look like UOB-2024-12345 or LAB-EE-07");
     if (!EMAIL_RE.test(req.email || "")) fail("EG422", 422, "e-mail must end with @uobabylon.edu.iq");
     if (!(req.duration >= 1 && req.duration <= 4)) fail("EG422", 422, "duration must be 1 to 4 hours");
@@ -514,23 +605,30 @@
     var crcIn = ascii(VECTORS.nist.crc32_check.ascii);
     check(("00000000" + crc32(crcIn, 0, crcIn.length).toString(16)).slice(-8) === VECTORS.nist.crc32_check.crc_hex, "CRC-32 check value");
     check(JSON.stringify(VECTORS.codebook_bit_lengths) === JSON.stringify(LENGTHS), "codebook_v1 bit lengths");
+    check(JSON.stringify(VECTORS.codebooks) === JSON.stringify(BOOKS.map(function (b) { return b.lengths; })), "v2.1 codebooks 0..3 bit lengths");
 
     VECTORS.frame_vectors.forEach(function (v) {
       var before = res.failed, inp = v.input, keyId = inp.key_id;
       if (v.encode_check) {
-        var ee = v.expected_encode, payload, len, flags = inp.flags || 0;
-        if (inp.kind === "command") {
+        var ee = v.expected_encode, payload, len, flags = inp.flags || 0, book = 0;
+        if (inp.kind === "diagnostic") {
+          payload = diagPayloads(inp.diag_id, unhex(inp.message_hex))[0];
+          len = C.CIPHER_SLOT;
+        } else if (inp.kind === "command") {
           var c = inp.command;
           payload = serializeCommand({ opcode: c.opcode, target: c.target_node, argX10: c.arg_x10, role: c.operator_role });
           len = 5;
         } else {
-          var p = choosePayload(inp.fields, inp.seq_nonce, inp.reference_fields);
+          var p = choosePayloadV21(PROFILE[TOPO.nodes[inp.node_id].sector] || 0, inp.fields, inp.seq_nonce, inp.reference_fields);
           check(p.compressed === !!ee.compressed, v.id + " compressed decision");
+          check(p.codebookId === ee.codebook_id, v.id + " codebook id " + p.codebookId);
+          book = p.codebookId;
           payload = p.bytes; len = p.len;
           if (p.compressed) flags |= C.FLAG_COMPRESSED;
         }
         check(len === ee.payload_len && hex(payload, 0, len) === ee.payload_hex, v.id + " payload");
-        var frame = sealFrame(keyId === 1 ? keys.uplink : keys.downlink, inp.node_id, keyId, inp.boot_epoch, inp.seq_nonce, inp.unix_ts, payload, len, flags);
+        var frame = sealFrame(keyId === 1 ? keys.uplink : keys.downlink, inp.node_id, keyId, inp.boot_epoch, inp.seq_nonce, inp.unix_ts, payload, len, flags,
+          book, inp.minor === undefined ? C.PROTO_MINOR_V21 : inp.minor);
         check(hex(frame) === ee.frame48_hex, v.id + " sealed 48 B frame");
         if (ee.wire84_hex) check(hex(fecEncode(frame)) === ee.wire84_hex, v.id + " 84 B Hamming wire");
       }
@@ -538,10 +636,18 @@
       check(o.status === ed.status, v.id + " status " + o.status);
       check(o.correctedBits === ed.corrected_bits, v.id + " corrected bits " + o.correctedBits);
       if (ed.payload_hex !== undefined && o.payload) check(hex(o.payload, 0, o.payloadLen) === ed.payload_hex, v.id + " decrypted payload");
+      if (ed.status === "OK") {
+        check(o.minor === ed.minor && o.codebookId === ed.codebook_id, v.id + " minor version + codebook id");
+        check(isDiagFragment(o) === !!ed.diag, v.id + " diagnostic fragment detection");
+      }
+      if (ed.diag && o.payload) {
+        check((o.payload[1] >> 4) === ed.diag.index && (o.payload[1] & 0x0F) === ed.diag.count && o.payload[2] === ed.diag.diag_id &&
+          hex(o.payload, 3, C.DIAG_DATA_BYTES) === ed.diag.data_hex, v.id + " diagnostic fragment fields");
+      }
       if (ed.fields && o.payload) {
         var got;
         if (o.flags & C.FLAG_COMPRESSED) {
-          var d = huffmanDecode(o.payload, o.payloadLen);
+          var d = huffmanDecode(o.payload, o.payloadLen, o.codebookId);
           got = d ? d.map(function (x, i) { return wrap16(inp.reference_fields[i] + x); }) : null;
         } else {
           got = fieldsFromRaw(o.payload);
@@ -711,11 +817,12 @@
   Twin.prototype.rtuFrame = function (id) {
     var r = this.rt[id], t = this.sample(id), fields = quantize(r.spec.sector, t), seq = r.seq++;
     var refOk = r.ref && r.refSeq === seq - (seq % C.KEYFRAME_INTERVAL);
-    var p = choosePayload(fields, seq, refOk ? r.ref : null);
+    var p = choosePayloadV21(PROFILE[r.spec.sector] || 0, fields, seq, refOk ? r.ref : null);
     if (seq % C.KEYFRAME_INTERVAL === 0) { r.ref = fields; r.refSeq = seq; }
     var flags = p.compressed ? C.FLAG_COMPRESSED : 0;
     if (this.isCritical(id, t)) flags |= C.FLAG_CRITICAL;
-    var frame = sealFrame(this.keys.uplink, id, C.KEY_UPLINK, this.bootEpoch, seq, Math.floor(Date.now() / 1000), p.bytes, p.len, flags);
+    var frame = sealFrame(this.keys.uplink, id, C.KEY_UPLINK, this.bootEpoch, seq, Math.floor(Date.now() / 1000), p.bytes, p.len, flags,
+      p.codebookId);
     var noisy = injectNoise(fecEncode(frame), this.chaosState.ber, this.rand);
     this.p.bitsFlipped += noisy.flipped;
     return noisy.wire;
@@ -768,7 +875,7 @@
     var fields;
     if (o.flags & C.FLAG_COMPRESSED) {
       var ref = r.keyFrames[o.bootEpoch + ":" + (o.seq - o.seq % C.KEYFRAME_INTERVAL)];
-      var d = ref ? huffmanDecode(o.payload, o.payloadLen) : null;
+      var d = ref ? huffmanDecode(o.payload, o.payloadLen, o.codebookId) : null;
       if (!d) { P.decodeFailed++; return "DECODE"; }
       fields = d.map(function (x, i) { return wrap16(ref[i] + x); });
     } else {
@@ -923,7 +1030,7 @@
       ack[0] = 0xAC; ack[1] = parsed.opcode; ack[2] = parsed.target; ack[3] = SIS.indexOf(v); put32(ack, 4, seq);
       var ackFrame = sealFrame(this.keys.uplink, ackNode, C.KEY_UPLINK, this.bootEpoch, ackRt.seq++, Math.floor(Date.now() / 1000), ack, 8,
         C.FLAG_CMD_FRAME | (v === SIS[0] ? 0 : C.FLAG_INTERLOCK));
-      var got = this.ingest(injectNoise(fecEncode(ackFrame), this.chaosState.ber, this.rand).wire);
+      var got = /** @type {any} */ (this.ingest(injectNoise(fecEncode(ackFrame), this.chaosState.ber, this.rand).wire));
       if (got && got.ack) verdict = SIS[got.ack.payload[3]] || SIS[4];
     }
     result.attempts = attempts - 1;
@@ -967,6 +1074,7 @@
   /** Same contract as POST /api/chaos. */
   Twin.prototype.chaos = function (type, body) {
     body = body || {};
+    /** @type {Object<string, any>} */
     var r;
     if (type === "dust") {
       var on = body.enabled === undefined ? !this.chaosState.dust : !!body.enabled;
@@ -1072,7 +1180,7 @@
 
   // =========================================================================================== export
   global.EcoGridDigitalTwin = {
-    version: "2.0.0",
+    version: "2.1.0",
     constants: C,
     sisVerdicts: SIS.slice(),
     stateNames: STATE_NAMES.slice(),
@@ -1080,8 +1188,9 @@
       hex: hex, unhex: unhex, crc32: crc32, hammingEncode: hammingEncode, hammingDecode: hammingDecode, fecEncode: fecEncode,
       fecDecode: fecDecode, aesEncryptBlock: function (key, block) { return aesEncryptBlock(expandKey(key), block); },
       gcmEncrypt: gcmEncrypt, gcmDecrypt: gcmDecrypt, buildIv: buildIv, huffmanEncode: huffmanEncode, huffmanDecode: huffmanDecode,
-      choosePayload: choosePayload, sealFrame: sealFrame, unwrap: unwrap, openWire: openWire, injectNoise: injectNoise,
-      codes: CODES.slice(), lengths: LENGTHS.slice()
+      choosePayload: choosePayload, choosePayloadV21: choosePayloadV21, diagPayloads: diagPayloads, isDiagFragment: isDiagFragment,
+      interleavePosition: interleavePosition, sealFrame: sealFrame, unwrap: unwrap, openWire: openWire, injectNoise: injectNoise,
+      codes: CODES.slice(), lengths: LENGTHS.slice(), books: BOOKS.map(function (b) { return b.lengths.slice(); })
     },
     entropy: { symbol: entropySymbol, ofSymbols: entropyOfSymbols, classify: classify },
     evaluateEdgeSis: evaluateEdgeSis,

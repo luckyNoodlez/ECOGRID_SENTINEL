@@ -2,6 +2,7 @@ package com.ecogrid;
 
 import com.ecogrid.api.NocHttpBridge;
 import com.ecogrid.codec.WireCodec;
+import com.ecogrid.config.SecurityPolicy;
 import com.ecogrid.config.Topology;
 import com.ecogrid.core.GatewayRuntime;
 import com.ecogrid.db.InMemoryRepository;
@@ -68,8 +69,17 @@ public final class GatewayMain {
         Path xml = root.resolve("5_database-sql-xml/xml/campus_microgrid.xml");
         Path xsd = root.resolve("5_database-sql-xml/xml/microgrid_schema.xsd");
         Topology topo = Topology.load(xml, xsd);
-        WireCodec.KeyRing keys = new WireCodec.KeyRing(WireCodec.keyFromEnv("ECOGRID_UPLINK_KEY_HEX", true),
-                WireCodec.keyFromEnv("ECOGRID_DOWNLINK_KEY_HEX", false));
+        // v2.1: one validated policy for keys, API token and TLS; production mode refuses to start without them
+        SecurityPolicy policy;
+        try {
+            policy = SecurityPolicy.fromEnv();
+        } catch (SecurityPolicy.ConfigException e) {
+            System.err.println("[gateway] FATAL: refusing to start with an insecure configuration:");
+            for (String p : e.problems()) System.err.println("[gateway]   - " + p);
+            System.exit(SecurityPolicy.EXIT_CONFIG);
+            return;
+        }
+        WireCodec.KeyRing keys = policy.keyRing();
 
         Repository repo;
         String dbInfo;
@@ -89,7 +99,7 @@ public final class GatewayMain {
 
         GatewayRuntime rt = new GatewayRuntime(new GatewayRuntime.Config(udpPort, rtuHost, rtuPort, stateDir, verbose), topo, keys, repo);
         rt.start();
-        NocHttpBridge http = new NocHttpBridge(rt, httpPort, Files.isDirectory(webRoot) ? webRoot : null);
+        NocHttpBridge http = new NocHttpBridge(rt, httpPort, Files.isDirectory(webRoot) ? webRoot : null, policy);
         http.start();
 
         System.out.println("==================================================================================");
@@ -104,7 +114,9 @@ public final class GatewayMain {
         System.out.printf(" web root   %s%n", Files.isDirectory(webRoot) ? webRoot : "(none)");
         System.out.printf(" database   %s%n", dbInfo);
         System.out.printf(" WAL        %s (pending %d frames)%n", stateDir.resolve("wal"), rt.resilience().wal().pending());
-        if (System.getenv("ECOGRID_UPLINK_KEY_HEX") == null || System.getenv("ECOGRID_UPLINK_KEY_HEX").isBlank()) {
+        System.out.printf(" security   mode %s | API token %s | %s%n", policy.mode(), policy.tokenRequired() ? "required" : "off (lab)",
+                http.tls() ? "TLS (PKCS#12)" : "plain HTTP (lab)");
+        if (policy.demoKeys()) {
             System.out.println(" keys       DEMO keys in use - set ECOGRID_UPLINK_KEY_HEX / ECOGRID_DOWNLINK_KEY_HEX outside the lab");
         }
         System.out.println("==================================================================================");

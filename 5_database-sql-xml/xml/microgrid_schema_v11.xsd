@@ -1,0 +1,135 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  EcoGrid Sentinel v2.1 - XSD 1.1 assertion layer over microgrid_schema.xsd.
+
+  XSD 1.0 checks types, ranges and uniqueness; it cannot relate one value to another. This schema
+  includes the 1.0 schema unchanged and overrides only the root element, whose type extends
+  EcoGridTopologyType with xs:assert co-constraints (XPath 2.0). XSD 1.0 engines (javax.xml.validation,
+  .NET) keep using microgrid_schema.xsd; tools/sync_topology.py validates the manifest against both,
+  and tools/verify_xsd11.py proves every assertion fires on a mutated manifest.
+-->
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           xmlns:vc="http://www.w3.org/2007/XMLSchema-versioning"
+           vc:minVersion="1.1"
+           targetNamespace="urn:ecogrid:sentinel:v2"
+           xmlns:eg="urn:ecogrid:sentinel:v2"
+           elementFormDefault="qualified">
+
+  <xs:override schemaLocation="microgrid_schema.xsd">
+    <xs:element name="EcoGridTopology" type="eg:EcoGridTopologyType11">
+      <xs:key name="ZoneKey">
+        <xs:selector xpath="eg:NetworkZones/eg:Zone"/>
+        <xs:field xpath="@id"/>
+      </xs:key>
+      <xs:unique name="UniqueZoneVlan">
+        <xs:selector xpath="eg:NetworkZones/eg:Zone"/>
+        <xs:field xpath="@vlan"/>
+      </xs:unique>
+      <xs:keyref name="NodeZoneRef" refer="eg:ZoneKey">
+        <xs:selector xpath="eg:Nodes/eg:Node"/>
+        <xs:field xpath="@zoneRef"/>
+      </xs:keyref>
+      <xs:unique name="UniqueNodeNumericId">
+        <xs:selector xpath="eg:Nodes/eg:Node"/>
+        <xs:field xpath="@numericId"/>
+      </xs:unique>
+      <xs:unique name="UniqueNodeCode">
+        <xs:selector xpath="eg:Nodes/eg:Node"/>
+        <xs:field xpath="@code"/>
+      </xs:unique>
+      <xs:unique name="UniqueNodeIpv4">
+        <xs:selector xpath="eg:Nodes/eg:Node"/>
+        <xs:field xpath="@ipAddress"/>
+      </xs:unique>
+      <xs:unique name="UniqueNodeIpv6">
+        <xs:selector xpath="eg:Nodes/eg:Node"/>
+        <xs:field xpath="@ipv6Address"/>
+      </xs:unique>
+      <xs:keyref name="BindingZoneRef" refer="eg:ZoneKey">
+        <xs:selector xpath="eg:ServiceBindings/eg:Binding"/>
+        <xs:field xpath="@zoneRef"/>
+      </xs:keyref>
+      <xs:unique name="UniqueBindingSocket">
+        <xs:selector xpath="eg:ServiceBindings/eg:Binding"/>
+        <xs:field xpath="@host"/>
+        <xs:field xpath="@protocol"/>
+        <xs:field xpath="@portFrom"/>
+      </xs:unique>
+    </xs:element>
+  </xs:override>
+
+  <xs:complexType name="EcoGridTopologyType11">
+    <xs:complexContent>
+      <xs:extension base="eg:EcoGridTopologyType">
+
+        <!-- A1 sector <-> code prefix <-> numeric id block <-> capacity unit -->
+        <xs:assert test="every $n in eg:Nodes/eg:Node satisfies
+                           ($n/@sector = 'SOLAR_BANK'     and starts-with($n/@code, 'S') and xs:integer($n/@numericId) le 3
+                              and $n/eg:CapacityUnit = 'kWp')
+                        or ($n/@sector = 'BATTERY_VAULT'  and starts-with($n/@code, 'B') and xs:integer($n/@numericId) ge 4
+                              and xs:integer($n/@numericId) le 7 and $n/eg:CapacityUnit = 'kWh')
+                        or ($n/@sector = 'FILTRATION_BAY' and starts-with($n/@code, 'F') and xs:integer($n/@numericId) ge 8
+                              and $n/eg:CapacityUnit = 'kW_load')"/>
+
+        <!-- A2 sector-specific safety attributes: required where they apply, forbidden elsewhere -->
+        <xs:assert test="every $n in eg:Nodes/eg:Node satisfies (every $l in $n/eg:SafetyLimits satisfies
+                           if ($n/@sector = 'BATTERY_VAULT')
+                             then exists($l/@minSoCPercent) and exists($l/@maxDoDPercent)
+                                  and empty($l/@maxPm25UgM3) and empty($l/@maxTdsPpm)
+                           else if ($n/@sector = 'FILTRATION_BAY')
+                             then exists($l/@maxPm25UgM3) and exists($l/@maxTdsPpm)
+                                  and empty($l/@minSoCPercent) and empty($l/@maxDoDPercent)
+                           else empty($l/@minSoCPercent) and empty($l/@maxDoDPercent)
+                                and empty($l/@maxPm25UgM3) and empty($l/@maxTdsPpm))"/>
+
+        <!-- A3 SoC window: SoC_min < SoC_max (100 %), SoC_min + DoD_max = 100, and the per-node floor never
+                undercuts the campus-wide floor (the Edge SIS interlock compares against SoC_min) -->
+        <xs:assert test="every $l in eg:Nodes/eg:Node[@sector = 'BATTERY_VAULT']/eg:SafetyLimits satisfies
+                           xs:decimal($l/@minSoCPercent) lt 100
+                           and xs:decimal($l/@minSoCPercent) + xs:decimal($l/@maxDoDPercent) eq 100
+                           and xs:decimal($l/@minSoCPercent) ge xs:decimal(eg:Metadata/eg:MinBatterySoCPercent)"/>
+        <xs:assert test="xs:decimal(eg:Metadata/eg:MinBatterySoCPercent) + xs:decimal(eg:Metadata/eg:MaxBatteryDoDPercent) eq 100"/>
+
+        <!-- A4 thermal ceilings by chemistry/equipment: PV modules <= 85 degC, LiFePO4 <= 60 degC,
+                RO/HEPA electronics <= 60 degC; every trip point above 40 degC so Hillah summer ambient
+                does not trip healthy equipment -->
+        <xs:assert test="every $n in eg:Nodes/eg:Node satisfies
+                           xs:decimal($n/eg:SafetyLimits/@maxTempC) gt 40
+                           and xs:decimal($n/eg:SafetyLimits/@maxTempC) le (if ($n/@sector = 'SOLAR_BANK') then 85 else 60)"/>
+
+        <!-- A5 LOTO: MAINTENANCE if and only if the edge interlock is locked -->
+        <xs:assert test="every $n in eg:Nodes/eg:Node satisfies
+                           (string($n/@state) = 'MAINTENANCE') eq (string($n/eg:SafetyLimits/@edgeInterlockLocked) = ('true', '1'))"/>
+
+        <!-- A6 installed capacity totals match the metadata -->
+        <xs:assert test="sum(eg:Nodes/eg:Node[@sector = 'SOLAR_BANK']/eg:CapacityValue/xs:decimal(.))
+                           eq xs:decimal(eg:Metadata/eg:TotalSolarKwp)"/>
+        <xs:assert test="sum(eg:Nodes/eg:Node[@sector = 'BATTERY_VAULT']/eg:CapacityValue/xs:decimal(.))
+                           eq xs:decimal(eg:Metadata/eg:TotalBatteryKwh)"/>
+
+        <!-- A7 every node address lies inside its zone's /24 and /64 -->
+        <!-- nested quantifiers (not "every $a in X, $b in Y"): each range expression is then evaluated
+             against the asserted element itself, on every XPath 2.0 engine -->
+        <xs:assert test="every $n in eg:Nodes/eg:Node satisfies
+                           (every $z in eg:NetworkZones/eg:Zone[string(@id) = string($n/@zoneRef)] satisfies
+                              ends-with($z/@ipv4Cidr, '.0/24') and ends-with($z/@ipv6Cidr, '::/64')
+                              and starts-with($n/@ipAddress, replace($z/@ipv4Cidr, '0/24$', ''))
+                              and starts-with($n/@ipv6Address, replace($z/@ipv6Cidr, '/64$', '')))"/>
+
+        <!-- A8 service bindings: portFrom <= portTo, concrete hosts inside their zone, and no two bindings on
+                the same host and protocol with overlapping port ranges ("*" = every RTU in the zone) -->
+        <xs:assert test="every $b in eg:ServiceBindings/eg:Binding satisfies
+                           xs:integer($b/@portFrom) le xs:integer($b/@portTo)
+                           and (string($b/@host) = '*' or starts-with(string($b/@host),
+                                replace(eg:NetworkZones/eg:Zone[@id = $b/@zoneRef]/@ipv4Cidr, '0/24$', '')))"/>
+        <xs:assert test="every $a in eg:ServiceBindings/eg:Binding satisfies
+                         (every $b in eg:ServiceBindings/eg:Binding satisfies
+                           ($a is $b) or $a/@protocol != $b/@protocol
+                           or not(string($a/@host) = string($b/@host)
+                                  or ((string($a/@host) = '*' or string($b/@host) = '*') and string($a/@zoneRef) = string($b/@zoneRef)))
+                           or xs:integer($a/@portTo) lt xs:integer($b/@portFrom)
+                           or xs:integer($b/@portTo) lt xs:integer($a/@portFrom))"/>
+      </xs:extension>
+    </xs:complexContent>
+  </xs:complexType>
+</xs:schema>

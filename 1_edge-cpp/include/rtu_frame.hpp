@@ -1,7 +1,8 @@
-// EcoGrid Sentinel v2.0 - Course 1/2: RtuFrame48, CRC-32, Hamming(7,4) FEC, RF noise and Edge SIS.
+// EcoGrid Sentinel v2.1 - Course 1/2: RtuFrame48, CRC-32, Hamming(7,4) FEC, interleaver, RF noise, Edge SIS.
 //
 // Wire order (uplink):  payload -> AES-256-GCM (crypto_huffman.hpp) -> RtuFrame48 + CRC-32
-//                       -> Hamming(7,4) 48 B -> 84 B -> RF noise -> UDP sendto()
+//                       -> Hamming(7,4) 48 B -> 96 codewords -> 96 x 7 block interleaver -> 84 B
+//                       -> RF noise -> UDP sendto()
 // All multi-byte header fields are big-endian on the wire. Serialisation never relies on host
 // endianness: values are written byte by byte, so the same code is correct on x86 and ARM.
 #pragma once
@@ -17,7 +18,12 @@
 namespace ecogrid {
 
 constexpr uint16_t FRAME_MAGIC              = 0x4847; // "HG"
-constexpr uint8_t  CODEC_VER_1              = 0x01;
+constexpr uint8_t  CODEC_VER_1              = 0x01;  // protocol minor 1 = v2.0 header semantics
+constexpr uint8_t  PROTO_MINOR_V21          = 0x02;  // protocol minor 2 = v2.1 (codebook nibble, diagnostics)
+constexpr uint8_t  DIAG_MARKER              = 0xDF;  // payload[0] of a diagnostic fragment
+constexpr std::size_t DIAG_DATA_BYTES       = 9;
+constexpr std::size_t DIAG_MAX_FRAGMENTS    = 15;
+constexpr std::size_t INTERLEAVE_DEPTH      = 96;    // whole frame: bursts <= 96 wire bits are repaired
 constexpr uint8_t  FLAG_COMPRESSED          = 0x10;
 constexpr uint8_t  FLAG_CRITICAL            = 0x20;
 constexpr uint8_t  FLAG_CMD_FRAME           = 0x40;
@@ -37,13 +43,13 @@ constexpr uint8_t     MAX_NODE_ID   = 11;
 struct RtuFrame48 {
     // --- 16-byte authenticated header (AAD for AES-256-GCM) -------------------------------
     uint8_t  magic_be[2];      // 0x00  0x4847 big-endian
-    uint8_t  ver_flags;        // 0x02  [3:0] codec version | 0x10 COMPRESSED | 0x20 CRITICAL | 0x40 CMD | 0x80 INTERLOCK
+    uint8_t  ver_flags;        // 0x02  [3:0] protocol minor (1 v2.0, 2 v2.1) | 0x10 COMPRESSED | 0x20 CRITICAL | 0x40 CMD | 0x80 INTERLOCK
     uint8_t  node_id;          // 0x03  0..11 (S1-S4, B1-B4, F1-F4)
     uint8_t  boot_epoch_be[2]; // 0x04  persisted RTU boot counter (no GCM IV reuse across reboots)
     uint8_t  seq_nonce_be[4];  // 0x06  monotonic per-boot sequence number
     uint8_t  unix_ts_be[4];    // 0x0A  RTU UTC timestamp
     uint8_t  payload_len;      // 0x0E  valid plaintext bytes (1..12) before zero padding
-    uint8_t  key_id;           // 0x0F  1 = uplink, 2 = downlink
+    uint8_t  key_id;           // 0x0F  [3:0] 1 = uplink, 2 = downlink | [7:4] Huffman codebook id (v2.1)
     // --- 12-byte fixed-width encrypted payload (no length side channel) ------------------
     uint8_t  ciphertext[12];   // 0x10
     // --- 16-byte full NIST SP 800-38D GCM tag --------------------------------------------
@@ -142,19 +148,21 @@ inline uint8_t hamming74_decode_codeword(uint8_t cw, uint32_t& corrected_bits) {
 
 using Wire84 = std::array<uint8_t, WIRE_BYTES>;
 
-inline Wire84 fec_encode_48_to_84(const uint8_t* raw48) {
+// Wire bit index of codeword `row` (0..95), codeword bit `col` (0 = p1 .. 6 = d0) for a block interleaver of
+// `depth` codewords: each block of `depth` codewords is sent column by column. depth 1 = the v2.0 order.
+constexpr std::size_t interleave_position(std::size_t row, std::size_t col, std::size_t depth = INTERLEAVE_DEPTH) {
+    return (row / depth) * 7 * depth + col * depth + (row % depth);
+}
+
+inline Wire84 fec_encode_48_to_84(const uint8_t* raw48, std::size_t depth = INTERLEAVE_DEPTH) {
     Wire84 out{};
-    uint32_t bit_buf = 0;
-    int bit_cnt = 0;
-    std::size_t out_idx = 0;
-    for (std::size_t i = 0; i < FRAME_BYTES; ++i) {
-        const uint8_t nibs[2] = {static_cast<uint8_t>((raw48[i] >> 4) & 0x0F), static_cast<uint8_t>(raw48[i] & 0x0F)};
-        for (uint8_t nib : nibs) {
-            bit_buf = (bit_buf << 7) | hamming74_encode_nibble(nib);
-            bit_cnt += 7;
-            while (bit_cnt >= 8) {
-                bit_cnt -= 8;
-                out[out_idx++] = static_cast<uint8_t>((bit_buf >> bit_cnt) & 0xFFu);
+    for (std::size_t row = 0; row < 96; ++row) {
+        const uint8_t byte = raw48[row / 2];
+        const uint8_t cw = hamming74_encode_nibble(static_cast<uint8_t>((row & 1u) ? (byte & 0x0F) : (byte >> 4)));
+        for (std::size_t col = 0; col < 7; ++col) {
+            if ((cw >> (6 - col)) & 1u) {
+                const std::size_t t = interleave_position(row, col, depth);
+                out[t >> 3] |= static_cast<uint8_t>(0x80u >> (t & 7u));
             }
         }
     }
@@ -163,25 +171,24 @@ inline Wire84 fec_encode_48_to_84(const uint8_t* raw48) {
 
 inline Wire84 fec_encode_48_to_84(const RtuFrame48& frame) { return fec_encode_48_to_84(bytes_of(frame)); }
 
-// Returns the number of repaired bits; writes 48 bytes into out48.
-inline uint32_t fec_decode_84_to_48(const uint8_t* wire84, uint8_t* out48) {
-    uint32_t bit_buf = 0, repairs = 0;
-    int bit_cnt = 0;
-    std::size_t nib_idx = 0;
-    uint8_t nibbles[96];
-    for (std::size_t i = 0; i < WIRE_BYTES; ++i) {
-        bit_buf = (bit_buf << 8) | wire84[i];
-        bit_cnt += 8;
-        while (bit_cnt >= 7) {
-            bit_cnt -= 7;
-            nibbles[nib_idx++] = hamming74_decode_codeword(static_cast<uint8_t>((bit_buf >> bit_cnt) & 0x7Fu), repairs);
+// De-interleaves and repairs; returns the number of repaired bits and writes 48 bytes into out48.
+inline uint32_t fec_decode_84_to_48(const uint8_t* wire84, uint8_t* out48, std::size_t depth = INTERLEAVE_DEPTH) {
+    uint32_t repairs = 0;
+    for (std::size_t row = 0; row < 96; ++row) {
+        uint8_t cw = 0;
+        for (std::size_t col = 0; col < 7; ++col) {
+            const std::size_t t = interleave_position(row, col, depth);
+            cw = static_cast<uint8_t>((cw << 1) | ((wire84[t >> 3] >> (7 - (t & 7u))) & 1u));
         }
-    }
-    for (std::size_t i = 0; i < FRAME_BYTES; ++i) {
-        out48[i] = static_cast<uint8_t>((nibbles[2 * i] << 4) | nibbles[2 * i + 1]);
+        const uint8_t nib = hamming74_decode_codeword(cw, repairs);
+        if (row & 1u) out48[row / 2] = static_cast<uint8_t>(out48[row / 2] | nib);
+        else out48[row / 2] = static_cast<uint8_t>(nib << 4);
     }
     return repairs;
 }
+
+// Wire bit index of one codeword bit in the v2.1 layout (tests, vectors, benchmarks).
+constexpr std::size_t codeword_bit(std::size_t row, std::size_t col) { return interleave_position(row, col); }
 
 // Application-layer RF channel emulator: flips bits AFTER Hamming encoding and BEFORE sendto(),
 // so the kernel's UDP checksum is computed over the already-noisy bytes and never drops them.
@@ -196,6 +203,20 @@ inline uint32_t inject_rf_channel_noise(Wire84& wire, double ber, std::mt19937_6
                 byte ^= static_cast<uint8_t>(1u << b);
                 ++flips;
             }
+        }
+    }
+    return flips;
+}
+
+// Burst error emulator (Chaos #2 burst mode, tests): `length` adjacent wire bits starting at `start`, first and
+// last flipped, inner bits flipped with probability 1/2. Returns the number of flipped bits.
+inline uint32_t inject_rf_burst(Wire84& wire, std::size_t start, std::size_t length, std::mt19937_64& rng) {
+    uint32_t flips = 0;
+    for (std::size_t i = 0; i < length && start + i < WIRE_BYTES * 8; ++i) {
+        if (i == 0 || i + 1 == length || (rng() & 1u)) {
+            const std::size_t t = start + i;
+            wire[t >> 3] ^= static_cast<uint8_t>(0x80u >> (t & 7u));
+            ++flips;
         }
     }
     return flips;

@@ -1,0 +1,5 @@
+# shell scripts and CI files must keep LF on every checkout (Windows autocrlf included)
+*.sh text eol=lf
+.githooks/* text eol=lf
+*.yml text eol=lf
+*.cjs text eol=lf

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-EcoGrid Sentinel v2.0 - Course 2: Information Theory & Channel Coding Lab.
+EcoGrid Sentinel v2.1 - Course 2: Information Theory & Channel Coding Lab.
 
 This file is BOTH the course lab CLI and the *reference implementation* of the
 codec_v1 wire pipeline. tools/sync_topology.py imports it to generate the golden
@@ -11,7 +11,14 @@ Wire pipeline (uplink, RTU -> DMZ gateway):
     Quantize (int16 fields) -> Delta vs key frame -> Static canonical Huffman
     (raw fallback) -> fixed 12-byte zero-padded slot -> AES-256-GCM (16B AAD,
     12B ciphertext, 16B tag) -> IEEE 802.3 CRC-32 -> Hamming(7,4) FEC (48B -> 84B)
-    -> application-layer RF noise.
+    -> 96 x 7 block bit interleaver (v2.1) -> application-layer RF noise.
+
+Protocol v2.1 (same 48-byte RtuFrame48 layout):
+    ver_flags[3:0] = protocol minor version (1 = v2.0, 2 = v2.1; receivers accept both)
+    key_id[3:0]    = key id (1 uplink, 2 downlink); key_id[7:4] = Huffman codebook id
+                     (0 = codebook_v1, 1..3 = trained sector profiles from codebooks_v2.json)
+    diagnostic fragments: minor >= 2, !COMPRESSED, !CMD, payload_len 12, payload[0] = 0xDF:
+                     [0xDF, index<<4 | count, diag_id, 9 data bytes] -> up to 15 x 9 = 135 bytes
 
 Pure standard library only (zlib for CRC-32 cross-check); AES-256 and GCM are
 implemented here from FIPS-197 / NIST SP 800-38D and self-checked against the
@@ -23,6 +30,7 @@ CLI:
     python entropy_and_fec_lab.py ber             # analytic + Monte Carlo Hamming(7,4) table
     python entropy_and_fec_lab.py entropy         # Miller-Madow detector demo (stuck / normal / fuzz)
     python entropy_and_fec_lab.py benchmarks      # writes benchmarks.md from measured runs
+    python train_codebooks.py                     # (re)train sector-profile codebooks_v2.json
 """
 from __future__ import annotations
 
@@ -39,12 +47,19 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CODEBOOK_PATH = os.path.join(HERE, "codebook_v1.json")
+CODEBOOKS_V2_PATH = os.path.join(HERE, "codebooks_v2.json")
 
 # ----------------------------------------------------------------------------
 # 1. Frame constants (identical in rtu_frame.hpp, WireCodec.java, codec-twin.js)
 # ----------------------------------------------------------------------------
 FRAME_MAGIC = 0x4847            # "HG"
-CODEC_VER_1 = 0x01
+CODEC_VER_1 = 0x01               # protocol minor 1 = v2.0 frames
+PROTO_MINOR_V21 = 0x02           # protocol minor 2 = v2.1 frames (codebook nibble, diagnostic fragments)
+SUPPORTED_MINORS = (CODEC_VER_1, PROTO_MINOR_V21)
+DIAG_MARKER = 0xDF
+DIAG_DATA_BYTES = 9
+DIAG_MAX_FRAGMENTS = 15
+INTERLEAVE_DEPTH = 96            # whole frame: any burst <= 96 wire bits hits each codeword at most once
 FLAG_COMPRESSED = 0x10
 FLAG_CRITICAL = 0x20
 FLAG_CMD_FRAME = 0x40
@@ -110,33 +125,56 @@ def hamming74_decode(cw: int) -> Tuple[int, int]:
     return nib, fixed
 
 
-def fec_encode_48_to_84(frame48: bytes) -> bytes:
-    assert len(frame48) == FRAME_BYTES
-    bitbuf, bitcnt, out = 0, 0, bytearray()
+def interleave_position(row: int, col: int, depth: int = INTERLEAVE_DEPTH) -> int:
+    """Wire bit index of codeword `row`, codeword bit `col` (0 = MSB p1 .. 6 = d0) for a block interleaver of
+    `depth` codewords: each block of `depth` codewords is sent column by column. depth 1 = v2.0 order."""
+    block, r = divmod(row, depth)
+    return block * 7 * depth + col * depth + r
+
+
+def fec_encode_48_to_84(frame48: bytes, depth: int = INTERLEAVE_DEPTH) -> bytes:
+    assert len(frame48) == FRAME_BYTES and 96 % depth == 0
+    cws = []
     for byte in frame48:
-        for nib in ((byte >> 4) & 0x0F, byte & 0x0F):
-            bitbuf = ((bitbuf << 7) | hamming74_encode_nibble(nib)) & 0xFFFFFFFF
-            bitcnt += 7
-            while bitcnt >= 8:
-                bitcnt -= 8
-                out.append((bitbuf >> bitcnt) & 0xFF)
-    assert len(out) == WIRE_BYTES and bitcnt == 0
+        cws.append(hamming74_encode_nibble((byte >> 4) & 0x0F))
+        cws.append(hamming74_encode_nibble(byte & 0x0F))
+    out = bytearray(WIRE_BYTES)
+    for row, cw in enumerate(cws):
+        for col in range(7):
+            if (cw >> (6 - col)) & 1:
+                t = interleave_position(row, col, depth)
+                out[t >> 3] |= 0x80 >> (t & 7)
     return bytes(out)
 
 
-def fec_decode_84_to_48(wire84: bytes) -> Tuple[bytes, int]:
-    assert len(wire84) == WIRE_BYTES
-    bitbuf, bitcnt, nibbles, repairs = 0, 0, [], 0
-    for byte in wire84:
-        bitbuf = ((bitbuf << 8) | byte) & 0xFFFFFFFF
-        bitcnt += 8
-        while bitcnt >= 7:
-            bitcnt -= 7
-            nib, fixed = hamming74_decode((bitbuf >> bitcnt) & 0x7F)
-            nibbles.append(nib)
-            repairs += fixed
+def fec_decode_84_to_48(wire84: bytes, depth: int = INTERLEAVE_DEPTH) -> Tuple[bytes, int]:
+    assert len(wire84) == WIRE_BYTES and 96 % depth == 0
+    nibbles, repairs = [], 0
+    for row in range(96):
+        cw = 0
+        for col in range(7):
+            t = interleave_position(row, col, depth)
+            cw = (cw << 1) | ((wire84[t >> 3] >> (7 - (t & 7))) & 1)
+        nib, fixed = hamming74_decode(cw)
+        nibbles.append(nib)
+        repairs += fixed
     out = bytes((nibbles[2 * i] << 4) | nibbles[2 * i + 1] for i in range(FRAME_BYTES))
     return out, repairs
+
+
+def codeword_bit(row: int, col: int) -> int:
+    """Wire bit index of one codeword bit in the v2.1 interleaved layout (for tests and vectors)."""
+    return interleave_position(row, col)
+
+
+def inject_burst(wire: bytes, start: int, length: int, rng: random.Random) -> bytes:
+    """Burst error of `length` bits starting at `start`: first and last bit flipped, inner bits random."""
+    w = bytearray(wire)
+    for i in range(length):
+        t = start + i
+        if i == 0 or i == length - 1 or rng.random() < 0.5:
+            w[t >> 3] ^= 0x80 >> (t & 7)
+    return bytes(w)
 
 
 def flip_bits(wire: bytes, bit_indices: Sequence[int]) -> bytes:
@@ -353,6 +391,21 @@ def load_codebook(path: str = CODEBOOK_PATH) -> List[int]:
     return lengths
 
 
+PROFILE_FOR_SECTOR = {"SOLAR_BANK": 1, "BATTERY_VAULT": 2, "FILTRATION_BAY": 3}
+
+
+def load_codebooks(path: str = CODEBOOKS_V2_PATH) -> List[List[int]]:
+    """Codebook lengths by id: 0 = codebook_v1 (Laplacian prior), 1..3 = trained sector profiles."""
+    with open(path, "r", encoding="utf-8") as fh:
+        books = json.load(fh)["codebooks"]
+    out: List[List[int]] = []
+    for i, b in enumerate(sorted(books, key=lambda x: x["id"])):
+        assert b["id"] == i, "codebook ids must be dense 0..n-1"
+        out.append(list(b["bit_lengths"]))
+    assert out[0] == load_codebook(), "codebook 0 must equal codebook_v1.json"
+    return out
+
+
 class BitWriter:
     def __init__(self):
         self.bits: List[int] = []
@@ -441,6 +494,46 @@ def choose_payload(codec: HuffmanCodec, fields: Sequence[int], seq: int,
     return comp, True
 
 
+def choose_payload_v21(codecs: Sequence["HuffmanCodec"], profile_id: int, fields: Sequence[int], seq: int,
+                       reference: Optional[Sequence[int]]) -> Tuple[bytes, bool, int]:
+    """v2.1 encoder: code the deltas with codebook 0 and with the node's sector profile codebook and keep the
+    shorter (ties -> lower id); raw when it is a key slot, > 12 B or not smaller than raw.
+    Returns (payload, compressed, codebook_id)."""
+    raw = encode_raw_fields(fields)
+    if seq % KEYFRAME_INTERVAL == 0 or reference is None:
+        return raw, False, 0
+    deltas = [to_int16(f - r) for f, r in zip(fields, reference)]
+    best: Optional[Tuple[int, int, bytes]] = None
+    for cb in sorted({0, profile_id}):
+        comp, nbits = codecs[cb].encode_deltas(deltas)
+        cand = (len(comp), cb, comp)
+        if best is None or cand[:2] < best[:2]:
+            best = cand
+    assert best is not None
+    if best[0] > CIPHER_SLOT or best[0] >= len(raw):
+        return raw, False, 0
+    return best[2], True, best[1]
+
+
+def diag_payloads(diag_id: int, message: bytes) -> List[bytes]:
+    """Splits a diagnostic message (<= 135 B) into 12-byte fragment payloads."""
+    if not message or len(message) > DIAG_DATA_BYTES * DIAG_MAX_FRAGMENTS:
+        raise ValueError("diagnostic message must be 1..135 bytes")
+    chunks = [message[i:i + DIAG_DATA_BYTES] for i in range(0, len(message), DIAG_DATA_BYTES)]
+    return [bytes([DIAG_MARKER, (i << 4) | len(chunks), diag_id & 0xFF]) + c.ljust(DIAG_DATA_BYTES, b"\x00")
+            for i, c in enumerate(chunks)]
+
+
+def parse_diag(payload: bytes) -> Optional[Tuple[int, int, int, bytes]]:
+    """(index, count, diag_id, 9 data bytes) or None when the payload is not a well-formed fragment."""
+    if len(payload) != CIPHER_SLOT or payload[0] != DIAG_MARKER:
+        return None
+    idx, cnt = payload[1] >> 4, payload[1] & 0x0F
+    if cnt == 0 or idx >= cnt:
+        return None
+    return idx, cnt, payload[2], payload[3:]
+
+
 # ----------------------------------------------------------------------------
 # 6. 48-byte authenticated frame
 # ----------------------------------------------------------------------------
@@ -449,11 +542,13 @@ def build_iv(node_id: int, key_id: int, boot_epoch: int, seq: int, unix_ts: int)
 
 
 def seal_frame(key: bytes, node_id: int, key_id: int, boot_epoch: int, seq: int, unix_ts: int,
-               payload: bytes, flags: int) -> bytes:
+               payload: bytes, flags: int, codebook_id: int = 0, minor: int = PROTO_MINOR_V21) -> bytes:
     if not 1 <= len(payload) <= CIPHER_SLOT:
         raise ValueError("payload_len must be 1..12")
-    header = struct.pack(">HBBHIIBB", FRAME_MAGIC, CODEC_VER_1 | (flags & 0xF0), node_id,
-                         boot_epoch, seq, unix_ts, len(payload), key_id)
+    if not 0 <= codebook_id <= 15 or not 1 <= key_id <= 15:
+        raise ValueError("codebook_id and key_id are 4-bit fields")
+    header = struct.pack(">HBBHIIBB", FRAME_MAGIC, (minor & 0x0F) | (flags & 0xF0), node_id,
+                         boot_epoch, seq, unix_ts, len(payload), (codebook_id << 4) | key_id)
     ct, tag = aes256_gcm_encrypt(key, build_iv(node_id, key_id, boot_epoch, seq, unix_ts),
                                  payload.ljust(CIPHER_SLOT, b"\x00"), header)
     body = header + ct + tag
@@ -466,23 +561,30 @@ class FrameError(Exception):
         self.code = code
 
 
-def open_wire(keys: Dict[int, bytes], wire84: bytes) -> dict:
-    """Receiver order: Hamming repair -> CRC-32 -> header checks -> AES-256-GCM verify/decrypt."""
+def open_wire(keys: Dict[int, bytes], wire84: bytes, num_codebooks: int = 4) -> dict:
+    """Receiver order: de-interleave + Hamming repair -> CRC-32 -> header checks -> AES-256-GCM verify/decrypt."""
     frame48, repairs = fec_decode_84_to_48(wire84)
     if crc32_ieee(frame48[:44]) != struct.unpack(">I", frame48[44:48])[0]:
         raise FrameError("CRC32_MISMATCH")
-    magic, verflags, node_id, epoch, seq, ts, plen, key_id = struct.unpack(">HBBHIIBB", frame48[:16])
+    magic, verflags, node_id, epoch, seq, ts, plen, key_byte = struct.unpack(">HBBHIIBB", frame48[:16])
     if magic != FRAME_MAGIC:
         raise FrameError("INVALID_MAGIC")
-    if node_id > 11 or not 1 <= plen <= CIPHER_SLOT or key_id not in keys or (verflags & 0x0F) != CODEC_VER_1:
+    minor, key_id, codebook_id = verflags & 0x0F, key_byte & 0x0F, key_byte >> 4
+    if (node_id > 11 or not 1 <= plen <= CIPHER_SLOT or key_id not in keys or minor not in SUPPORTED_MINORS
+            or codebook_id >= num_codebooks
+            or (codebook_id != 0 and (minor < PROTO_MINOR_V21 or not verflags & FLAG_COMPRESSED))):
         raise FrameError("INVALID_HEADER_FIELDS")
     pt = aes256_gcm_decrypt(keys[key_id], build_iv(node_id, key_id, epoch, seq, ts),
                             frame48[16:28], frame48[:16], frame48[28:44])
     if pt is None:
         raise FrameError("GCM_AUTH_FAILED")
+    payload = pt[:plen]
+    diag = None
+    if minor >= PROTO_MINOR_V21 and not verflags & (FLAG_COMPRESSED | FLAG_CMD_FRAME):
+        diag = parse_diag(payload)
     return {"frame48": frame48, "repairs": repairs, "flags": verflags & 0xF0, "node_id": node_id,
-            "boot_epoch": epoch, "seq": seq, "unix_ts": ts, "key_id": key_id,
-            "payload": pt[:plen], "padding": pt[plen:]}
+            "boot_epoch": epoch, "seq": seq, "unix_ts": ts, "key_id": key_id, "minor": minor,
+            "codebook_id": codebook_id, "payload": payload, "padding": pt[plen:], "diag": diag}
 
 
 # ----------------------------------------------------------------------------
@@ -603,6 +705,43 @@ def measure_compression(codec: HuffmanCodec, rng: random.Random, frames_per_node
     return stats
 
 
+def measure_compression_v21(codecs: Sequence[HuffmanCodec], rng: random.Random, frames_per_node: int = 2000,
+                            dust: bool = False) -> dict:
+    """Same streams as measure_compression, coded with the v2.1 best-of(codebook 0, sector profile) encoder."""
+    stats = {"frames": 0, "compressed": 0, "payload_bytes": 0, "raw_bytes": 0, "profile_used": 0}
+    for sector in ("SOLAR_BANK", "BATTERY_VAULT", "FILTRATION_BAY"):
+        for _node in range(4):
+            stream = simulate_node_stream(sector, frames_per_node, rng, dust=dust)
+            ref = None
+            for seq, fields in enumerate(stream):
+                payload, comp, cb = choose_payload_v21(codecs, PROFILE_FOR_SECTOR[sector], fields, seq, ref)
+                if seq % KEYFRAME_INTERVAL == 0:
+                    ref = fields
+                stats["frames"] += 1
+                stats["compressed"] += int(comp)
+                stats["profile_used"] += int(cb != 0)
+                stats["payload_bytes"] += len(payload)
+                stats["raw_bytes"] += RAW_PAYLOAD_BYTES
+    stats["mean_payload_bytes"] = stats["payload_bytes"] / stats["frames"]
+    stats["compression_ratio"] = stats["raw_bytes"] / stats["payload_bytes"]
+    stats["compressed_share"] = stats["compressed"] / stats["frames"]
+    return stats
+
+
+def burst_recovery(length: int, depth: int, trials: int, rng: random.Random) -> float:
+    """Share of frames fully recovered (Hamming + CRC) after one burst of `length` bits at a random offset."""
+    ok = 0
+    for _ in range(trials):
+        frame = bytes(rng.randrange(256) for _ in range(FRAME_BYTES))
+        body = frame[:44]
+        frame = body + struct.pack(">I", crc32_ieee(body))
+        wire = fec_encode_48_to_84(frame, depth)
+        rx = inject_burst(wire, rng.randrange(WIRE_BYTES * 8 - length + 1), length, rng)
+        out, _ = fec_decode_84_to_48(rx, depth)
+        ok += int(out == frame)
+    return ok / trials
+
+
 # ----------------------------------------------------------------------------
 # 10. Channel analysis
 # ----------------------------------------------------------------------------
@@ -690,9 +829,28 @@ def cmd_selftest(_args) -> int:
     for _ in range(300):
         frame = bytes(rng.randrange(256) for _ in range(FRAME_BYTES))
         wire = fec_encode_48_to_84(frame)
-        flips = [cw * 7 + rng.randrange(7) for cw in range(96) if rng.random() < 0.5]
+        flips = [codeword_bit(cw, rng.randrange(7)) for cw in range(96) if rng.random() < 0.5]
         out, repairs = fec_decode_84_to_48(flip_bits(wire, flips))
         assert out == frame and repairs == len(flips)
+    for _ in range(300):   # v2.1 interleaver: every burst of <= 96 wire bits is fully repaired
+        frame = bytes(rng.randrange(256) for _ in range(FRAME_BYTES))
+        length = rng.randint(2, 96)
+        rx = inject_burst(fec_encode_48_to_84(frame), rng.randrange(WIRE_BYTES * 8 - length + 1), length, rng)
+        assert fec_decode_84_to_48(rx)[0] == frame
+    for d in (1, 12, 96):
+        frame = bytes(rng.randrange(256) for _ in range(FRAME_BYTES))
+        assert fec_decode_84_to_48(fec_encode_48_to_84(frame, d), d) == (frame, 0)
+    books = load_codebooks()
+    for cb, lengths in enumerate(books):
+        assert abs(sum(2.0 ** -l for l in lengths) - 1.0) < 1e-12, cb
+        c = HuffmanCodec(lengths)
+        for _ in range(300):
+            deltas = [rng.choice([rng.randint(-15, 15), rng.randint(-3000, 3000)]) for _ in range(NUM_FIELDS)]
+            assert c.decode_deltas(c.encode_deltas(deltas)[0], NUM_FIELDS) == [to_int16(d) for d in deltas]
+    msg = b"RTU diag: boot epoch 7, 12 nodes, F2 LOTO locked, BER 1.5%"
+    frags = diag_payloads(9, msg)
+    parts = [parse_diag(f) for f in frags]
+    assert all(p is not None for p in parts) and b"".join(p[3] for p in parts).rstrip(b"\x00") == msg
     h, hmm, _k = miller_madow([32] * 256)
     assert classify_entropy(hmm, 256) == "ANOMALY_STUCK_REPLAY"
     syms = [entropy_symbol(int(round(rng.gauss(0, 1.7)))) for _ in range(256)]
@@ -700,7 +858,8 @@ def cmd_selftest(_args) -> int:
     syms = [rng.randrange(64) for _ in range(256)]
     assert classify_entropy(miller_madow(syms)[1], 256) == "ANOMALY_FUZZING_SPOOF"
     print("SELFTEST PASS: FIPS-197 AES-256, GCM TC16, CRC-32 check value, 2000 Huffman round trips, "
-          "300 Hamming(7,4) single-error repairs, Miller-Madow stuck/normal/fuzz classes")
+          "300 Hamming(7,4) single-error repairs, 300 interleaved bursts <= 96 bits repaired, {} codebooks, "
+          "diagnostic fragmentation, Miller-Madow stuck/normal/fuzz classes".format(len(books)))
     return 0
 
 
@@ -734,8 +893,16 @@ def cmd_benchmarks(args) -> int:
     codec = HuffmanCodec(load_codebook())
     with open(CODEBOOK_PATH, encoding="utf-8") as fh:
         model = json.load(fh)["model"]
+    codecs = [HuffmanCodec(l) for l in load_codebooks()]
+    state = rng.getstate()
     clear = measure_compression(codec, rng, args.frames)
     dust = measure_compression(codec, rng, args.frames, dust=True)
+    rng.setstate(state)   # identical streams for the v2.1 encoder
+    clear21 = measure_compression_v21(codecs, rng, args.frames)
+    dust21 = measure_compression_v21(codecs, rng, args.frames, dust=True)
+    burst_rng = random.Random(args.seed + 2)
+    burst_lengths = (1, 4, 8, 12, 13, 16, 24, 48, 96, 97, 128)
+    burst_rows = [(L, [burst_recovery(L, d, args.burst_trials, burst_rng) for d in (1, 12, 96)]) for L in burst_lengths]
     rows = []
     for ber in (0.005, 0.01, 0.015, 0.02, 0.03, 0.05):
         mc = monte_carlo_ber(ber, args.trials, rng)
@@ -750,7 +917,7 @@ def cmd_benchmarks(args) -> int:
         ent_rows.append((name, h, k, hmm, classify_entropy(hmm, 256)))
 
     lines = [
-        "# EcoGrid Sentinel v2.0 - Coding & Channel Benchmarks",
+        "# EcoGrid Sentinel v2.1 - Coding & Channel Benchmarks",
         "",
         "Generated by `python entropy_and_fec_lab.py benchmarks --seed {}` (measured, not hand-written).".format(args.seed),
         "Every number below comes from the reference codec in this folder, which the C++, Java and",
@@ -775,6 +942,31 @@ def cmd_benchmarks(args) -> int:
             name, st["frames"], st["compressed_share"], st["mean_payload_bytes"], st["compression_ratio"]))
     lines += [
         "",
+        "### 1b. v2.1 sector-profile codebooks (codebooks_v2.json, trained by `train_codebooks.py`, seed 1001)",
+        "",
+        "Same streams, coded with the v2.1 encoder: each delta frame is coded with codebook 0 and with the node's",
+        "sector profile, and the shorter code is sent (id in the key_id high nibble). Training seed 1001 is",
+        "disjoint from the benchmark seed {}, so this is held-out data.".format(args.seed),
+        "",
+        "| Scenario | v2.0 mean payload | v2.1 mean payload | v2.1 coded share | Profile book chosen | v2.1 ratio |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for name, a, b in (("Clear sky, solar noon", clear, clear21), ("Dust storm (Chaos #1)", dust, dust21)):
+        lines.append("| {} | {:.3f} B | {:.3f} B | {:.1%} | {:.1%} | {:.2f}x |".format(
+            name, a["mean_payload_bytes"], b["mean_payload_bytes"], b["compressed_share"],
+            b["profile_used"] / b["frames"], b["compression_ratio"]))
+    lines += [
+        "",
+        "| Codebook | Training symbols | H (bits) | L (bits/symbol) | Max length |",
+        "| :--- | ---: | ---: | ---: | ---: |",
+    ]
+    with open(CODEBOOKS_V2_PATH, encoding="utf-8") as fh:
+        for bk in json.load(fh)["codebooks"][1:]:
+            lines.append("| {} `{}` | {:,} | {:.3f} | {:.3f} | {} |".format(
+                bk["id"], bk["name"], bk["training_symbols"], bk["training_entropy_bits"],
+                bk["expected_code_length_bits"], max(bk["bit_lengths"])))
+    lines += [
+        "",
         "Every payload, coded or raw, travels in a fixed 12-byte encrypted slot, so the ciphertext length leaks nothing.",
         "Key frames (seq % 8 == 0) are raw so a lost frame breaks at most 7 deltas.",
         "",
@@ -795,6 +987,29 @@ def cmd_benchmarks(args) -> int:
         "closed form above gives {:.2f}% / {:.2f}% (the same ~{:.0f}x gain). Uncorrectable bursts are caught by CRC-32".format(
             p_frame_fec(0.015) * 100, p_frame_raw(0.015) * 100, p_frame_fec(0.015) / p_frame_raw(0.015)),
         "before AES-GCM runs; in {:,} Monte Carlo frames no corrupted frame ever reached the GCM stage undetected.".format(args.trials * len(rows)),
+    ]
+    lines += [
+        "",
+        "## 2b. Burst errors and the v2.1 block interleaver",
+        "",
+        "Hamming(7,4) repairs one bit per 7-bit codeword. Without interleaving (depth 1, v2.0) a burst of 2+",
+        "adjacent wire bits usually lands inside one codeword and kills the frame. v2.1 writes the 96 codewords",
+        "as a 96 x 7 matrix and sends it column by column, so wire bits t and t+1 belong to different codewords",
+        "and any burst of up to 96 bits touches each codeword at most once. A 12 x 7 interleaver (depth 12)",
+        "only protects bursts of up to 12 bits; the full-frame depth costs nothing extra because the whole",
+        "84-byte frame is already buffered before sendto().",
+        "",
+        "Recovered frames after ONE burst (first and last bit flipped, inner bits random), {} frames per cell:".format(args.burst_trials),
+        "",
+        "| Burst length (bits) | Depth 1 (v2.0, none) | Depth 12 (12 x 7) | Depth 96 (v2.1, 96 x 7) |",
+        "| ---: | ---: | ---: | ---: |",
+    ]
+    for L, (d1, d12, d96) in burst_rows:
+        lines.append("| {} | {:.1%} | {:.1%} | {:.1%} |".format(L, d1, d12, d96))
+    lines += [
+        "",
+        "Independent (memoryless) bit errors are unaffected by interleaving, so the BER table above holds for v2.1.",
+        "Frames whose burst is longer than 96 bits are still caught by CRC-32 before AES-GCM runs.",
         "",
         "## 3. Miller-Madow entropy detector (K = 64 bins, W = 256)",
         "",
@@ -815,8 +1030,10 @@ def cmd_benchmarks(args) -> int:
     out = os.path.join(HERE, "benchmarks.md")
     with open(out, "w", encoding="utf-8", newline="\n") as fh:
         fh.write("\n".join(lines))
-    print("benchmarks.md written ({} BER rows, compression ratio clear={:.2f}x dust={:.2f}x)".format(
-        len(rows), clear["compression_ratio"], dust["compression_ratio"]))
+    print("benchmarks.md written ({} BER rows, compression clear {:.2f}x -> {:.2f}x, dust {:.2f}x -> {:.2f}x, "
+          "24-bit burst recovery {:.0%} -> {:.0%})".format(
+              len(rows), clear["compression_ratio"], clear21["compression_ratio"], dust["compression_ratio"],
+              dust21["compression_ratio"], dict(burst_rows)[24][0], dict(burst_rows)[24][2]))
     return 0
 
 
@@ -834,6 +1051,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     m.add_argument("--frames", type=int, default=1500)
     m.add_argument("--trials", type=int, default=1500)
     m.add_argument("--seed", type=int, default=2026)
+    m.add_argument("--burst-trials", type=int, default=400)
     args = ap.parse_args(argv)
     return {"selftest": cmd_selftest, "codebook": cmd_codebook, "ber": cmd_ber,
             "entropy": cmd_entropy, "benchmarks": cmd_benchmarks}[args.cmd](args)
