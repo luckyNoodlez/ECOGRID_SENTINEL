@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="EcoGrid Sentinel NOC overview: live KPIs, power-flow schematic, Chaos Engineering controls and the DMZ gateway ingest pipeline for the HelioGrid campus microgrid.">
+  <title>Overview · EcoGrid Sentinel NOC</title>
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/style.css">
+  <script src="js/theme-init.js"></script>
+</head>
+<body data-page="overview">
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="index.html">
+        <svg viewBox="0 0 32 32" aria-hidden="true" focusable="false"><circle cx="16" cy="16" r="7" fill="#f59e0b"/><g stroke="#f59e0b" stroke-width="2.5" stroke-linecap="round"><path d="M16 2v4M16 26v4M2 16h4M26 16h4M6 6l3 3M23 23l3 3M6 26l3-3M23 9l3-3"/></g></svg>
+        <span>EcoGrid Sentinel <small>HelioGrid Campus Microgrid NOC</small></span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html" aria-current="page">Overview</a></li>
+          <li><a href="zones.html">Zones</a></li>
+          <li><a href="reserve.html">Reserve</a></li>
+          <li><a href="architecture.html">Architecture</a></li>
+        </ul>
+      </nav>
+      <p class="mode-badge" id="mode-badge" data-mode="twin" role="status">Digital Twin</p>
+      <button type="button" class="theme-toggle" id="theme-toggle" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M21 14.5A9 9 0 0 1 9.5 3a9 9 0 1 0 11.5 11.5z"/></svg>
+        <span class="theme-toggle-label">Dark theme</span>
+      </button>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="container page-intro" aria-labelledby="page-title">
+      <span class="eyebrow">University of Babylon · Hillah campus pilot · IEC 62443 SL-3</span>
+      <h1 id="page-title">Network operations overview</h1>
+      <p>EcoGrid Sentinel watches the 12-node HelioGrid microgrid: four solar banks (540 kWp), four battery vaults (1,000 kWh) and four air and water filtration bays. Field RTUs send 48-byte AES-256-GCM frames, protected by Hamming(7,4) forward error correction, to the DMZ gateway. This page shows live gateway data when the Java gateway is running, and a byte-exact browser Digital Twin when it is not.</p>
+    </section>
+
+    <section class="container section" aria-labelledby="chaos-title">
+      <div class="card chaos-bar">
+        <div class="section-head">
+          <h2 id="chaos-title">Chaos Engineering</h2>
+          <p class="muted" id="chaos-source">Commands go to the RTU daemon as signed ADMIN downlink frames.</p>
+        </div>
+        <ul class="chaos-grid">
+          <li class="chaos-item">
+            <h3><span id="dust-label">#1 Dust storm (haboob)</span> <button type="button" class="info-btn" data-modal="dust" aria-label="Trade-offs: dust storm and Edge safety interlocks">i</button></h3>
+            <p class="hint">Cuts irradiance to 25 % and pushes PM2.5 above the 180 µg/m³ limit, so filtration bays raise CRITICAL frames.</p>
+            <button type="button" class="btn btn--ghost" id="chaos-dust" aria-pressed="false" aria-describedby="chaos-dust-state">Start dust storm</button>
+            <p class="chaos-state" id="chaos-dust-state">Clear sky</p>
+          </li>
+          <li class="chaos-item">
+            <h3><span>#2 RF bit-error rate</span> <button type="button" class="info-btn" data-modal="fec" aria-label="Trade-offs: Hamming(7,4) forward error correction">i</button></h3>
+            <div class="field">
+              <label for="chaos-ber">Injected BER</label>
+              <div class="range-row">
+                <input type="range" id="chaos-ber" min="0" max="5" step="0.1" value="1.5" aria-valuetext="1.5 %" aria-describedby="chaos-ber-state">
+                <output id="chaos-ber-out" for="chaos-ber" aria-hidden="true">1.5 %</output>
+              </div>
+            </div>
+            <button type="button" class="btn btn--ghost" id="chaos-ber-apply">Apply bit-error rate</button>
+            <p class="chaos-state" id="chaos-ber-state">Measured BER: waiting for frames</p>
+          </li>
+          <li class="chaos-item">
+            <h3><span>#3 10k msg/s flood + fuzzing</span> <button type="button" class="info-btn" data-modal="flood" aria-label="Trade-offs: pre-authentication rate limiting and entropy detection">i</button></h3>
+            <p class="hint">A rogue socket replays captured frames for 30 s while sensor S3 is hijacked to send random temperatures.</p>
+            <button type="button" class="btn btn--ghost" id="chaos-flood" aria-pressed="false" aria-describedby="chaos-flood-state">Launch 30 s flood</button>
+            <p class="chaos-state" id="chaos-flood-state">No attack running</p>
+          </li>
+          <li class="chaos-item">
+            <h3><span>#4 Database blackout</span> <button type="button" class="info-btn" data-modal="breaker" aria-label="Trade-offs: circuit breaker and write-ahead log">i</button></h3>
+            <p class="hint">PostgreSQL writes fail. The circuit breaker opens and frames spill to the crash-safe disk WAL, then drain 70/30 on recovery.</p>
+            <button type="button" class="btn btn--ghost" id="chaos-db" aria-pressed="false" aria-describedby="chaos-db-state">Cut the database</button>
+            <p class="chaos-state" id="chaos-db-state">Database writes healthy</p>
+          </li>
+        </ul>
+        <p class="chaos-log muted" id="chaos-log" role="status" aria-live="polite"></p>
+      </div>
+    </section>
+
+    <section class="container section" aria-labelledby="kpi-title">
+      <div class="section-head">
+        <h2 id="kpi-title">Live summary</h2>
+        <p class="muted" id="kpi-updated" aria-live="polite">Syncing campus telemetry…</p>
+      </div>
+      <div class="kpi-grid">
+        <article class="card kpi kpi--solar" aria-labelledby="kpi-solar-label">
+          <h3 id="kpi-solar-label">Solar output</h3>
+          <p class="kpi-value"><span id="kpi-solar">0</span><span class="unit">kW</span></p>
+          <meter id="kpi-solar-meter" class="kpi-meter" min="0" max="540" value="0" aria-labelledby="kpi-solar-label" aria-describedby="kpi-solar-note">0 kW of 540 kWp</meter>
+          <p class="kpi-note" id="kpi-solar-note">of 540 kWp installed (S1–S4)</p>
+        </article>
+        <article class="card kpi kpi--battery" aria-labelledby="kpi-battery-label">
+          <h3 id="kpi-battery-label">Battery reserve</h3>
+          <p class="kpi-value"><span id="kpi-battery">0</span><span class="unit">%</span></p>
+          <meter id="kpi-battery-meter" class="kpi-meter" min="0" max="100" low="25" high="80" optimum="85" value="0" aria-labelledby="kpi-battery-label" aria-describedby="kpi-battery-note">0 % charged</meter>
+          <p class="kpi-note" id="kpi-battery-note">1,000 kWh across 4 vaults · SIS floor 20 %</p>
+        </article>
+        <article class="card kpi kpi--filter" aria-labelledby="kpi-filter-label">
+          <h3 id="kpi-filter-label">Air / water filtration</h3>
+          <p class="kpi-value" id="kpi-filter-state"><span class="status-pill status-ok">Normal</span></p>
+          <p class="kpi-note" id="kpi-filter-note">Waiting for F1–F4 telemetry</p>
+        </article>
+        <article class="card kpi kpi--nodes" aria-labelledby="kpi-nodes-label">
+          <h3 id="kpi-nodes-label">RTUs online</h3>
+          <p class="kpi-value"><span id="kpi-nodes">0</span><span class="unit">/ 12</span></p>
+          <p class="kpi-note" id="kpi-nodes-note">F2 is locked out for maintenance (LOTO)</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="container section schematic" aria-labelledby="schematic-title">
+      <div class="section-head">
+        <h2 id="schematic-title">Power-flow schematic</h2>
+      </div>
+      <div class="schematic-layout">
+        <div class="card">
+          <div class="toolbar">
+            <button type="button" class="btn btn--ghost" id="motion-toggle" aria-pressed="false" aria-describedby="motion-note">Pause flow animation</button>
+            <span class="muted" id="scenario-label">Scenario: clear sky</span>
+            <span class="hint" id="motion-note"></span>
+          </div>
+          <figure id="schematic-figure" class="is-animated">
+            <svg viewBox="0 0 400 440" role="img" aria-labelledby="svg-title svg-desc">
+              <title id="svg-title">HelioGrid power-flow diagram</title>
+              <desc id="svg-desc">The solar bank feeds the smart hub. The hub charges or draws from the battery vault and supplies campus buildings and the filtration bay. Current values are listed in the "Flow readings" list next to this diagram.</desc>
+              <defs>
+                <marker id="arrow-solar" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path class="arrow-solar" d="M0 0L10 5L0 10z"/></marker>
+                <marker id="arrow-battery" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path class="arrow-battery" d="M0 0L10 5L0 10z"/></marker>
+                <marker id="arrow-load" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path class="arrow-load" d="M0 0L10 5L0 10z"/></marker>
+                <marker id="arrow-filter" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path class="arrow-filter" d="M0 0L10 5L0 10z"/></marker>
+              </defs>
+              <path id="flow-solar" class="flow flow--solar" d="M95 92 L168 176" marker-end="url(#arrow-solar)"/>
+              <path id="flow-load" class="flow flow--load" d="M232 176 L305 92" marker-end="url(#arrow-load)"/>
+              <path id="flow-battery" class="flow flow--battery" d="M164 268 L99 344" marker-end="url(#arrow-battery)"/>
+              <path id="flow-filter" class="flow flow--filter" d="M232 264 L305 348" marker-end="url(#arrow-filter)"/>
+              <text id="svg-flow-solar" class="svg-flow-label" x="118" y="146" text-anchor="end">-- kW</text>
+              <text id="svg-flow-load" class="svg-flow-label" x="282" y="146">-- kW</text>
+              <text id="svg-flow-battery" class="svg-flow-label" x="118" y="300" text-anchor="end">-- kW</text>
+              <text id="svg-flow-filter" class="svg-flow-label" x="282" y="300">-- kW</text>
+              <rect class="svg-box svg-box--solar" x="10" y="10" width="170" height="80" rx="12"/>
+              <text class="svg-title" x="95" y="44" text-anchor="middle">Solar bank</text>
+              <text class="svg-sub" x="95" y="66" text-anchor="middle">S1–S4 · 540 kWp</text>
+              <rect class="svg-box svg-box--load" x="220" y="10" width="170" height="80" rx="12"/>
+              <text class="svg-title" x="305" y="44" text-anchor="middle">Campus load</text>
+              <text class="svg-sub" x="305" y="66" text-anchor="middle">Halls · labs · dorms</text>
+              <rect class="svg-box svg-box--hub" x="120" y="180" width="160" height="80" rx="12"/>
+              <text class="svg-title" x="200" y="214" text-anchor="middle">Smart hub</text>
+              <text class="svg-sub" x="200" y="236" text-anchor="middle">Inverter + EMS</text>
+              <rect class="svg-box svg-box--battery" x="10" y="350" width="170" height="80" rx="12"/>
+              <text class="svg-title" x="95" y="384" text-anchor="middle">Battery vault</text>
+              <text class="svg-sub" x="95" y="406" text-anchor="middle" id="svg-battery-sub">B1–B4 · 1,000 kWh</text>
+              <rect class="svg-box svg-box--filter" x="220" y="350" width="170" height="80" rx="12"/>
+              <text class="svg-title" x="305" y="384" text-anchor="middle">Filtration bay</text>
+              <text class="svg-sub" x="305" y="406" text-anchor="middle">F1–F4 · air + water</text>
+            </svg>
+            <figcaption>Arrows show the direction energy is moving right now. The battery arrow reverses when the vaults discharge at night or during a dust storm.</figcaption>
+          </figure>
+        </div>
+
+        <div class="card">
+          <h3 id="flow-list-title">Flow readings</h3>
+          <ul class="flow-list" aria-labelledby="flow-list-title">
+            <li class="flow-item flow-item--solar"><span>Solar bank → hub</span> <strong id="list-flow-solar">-- kW</strong></li>
+            <li class="flow-item flow-item--load"><span>Hub → campus load</span> <strong id="list-flow-load">-- kW</strong></li>
+            <li class="flow-item flow-item--battery"><span id="list-battery-label">Hub ↔ battery vault</span> <strong id="list-flow-battery">-- kW</strong></li>
+            <li class="flow-item flow-item--filter"><span>Hub → filtration bay</span> <strong id="list-flow-filter">-- kW</strong></li>
+          </ul>
+          <p class="muted card-note">Send a command to one node on the <a href="zones.html">zone monitor</a>, or book energy or filtration time with alert thresholds on the <a href="reserve.html">reservation form</a>.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="container section" aria-labelledby="pipe-title">
+      <div class="section-head">
+        <h2 id="pipe-title">DMZ gateway pipeline</h2>
+        <p class="muted" id="pipe-source">Stage 1 guard → Stage 2 FEC + crypto → Stage 3 entropy → Stage 4 breaker + WAL</p>
+      </div>
+      <div class="panel-grid">
+        <section class="card" aria-labelledby="ingest-title">
+          <div class="section-head">
+            <h3 id="ingest-title">Ingest and channel coding</h3>
+            <span>
+              <button type="button" class="info-btn" data-modal="huffman" aria-label="Trade-offs: static canonical Huffman compression">i</button>
+              <button type="button" class="info-btn" data-modal="gcm" aria-label="Trade-offs: AES-256-GCM authenticated encryption">i</button>
+            </span>
+          </div>
+          <dl class="stat-list" id="pipeline-stats">
+            <div><dt>Datagrams / s</dt><dd id="st-rx">0</dd></div>
+            <div class="stat--good"><dt>Accepted / s</dt><dd id="st-acc">0</dd></div>
+            <div class="stat--warn"><dt>Rate-limited / s</dt><dd id="st-rl">0</dd></div>
+            <div><dt>Measured BER</dt><dd id="st-ber">0 %</dd></div>
+            <div class="stat--good"><dt>Frames repaired by FEC</dt><dd id="st-fec">0</dd></div>
+            <div class="stat--good"><dt>Frame survival</dt><dd id="st-survival">--</dd></div>
+            <div class="stat--bad"><dt>CRC-32 rejects</dt><dd id="st-crc">0</dd></div>
+            <div class="stat--bad"><dt>Replay rejects</dt><dd id="st-replay">0</dd></div>
+            <div class="stat--bad"><dt>GCM tag failures</dt><dd id="st-gcm">0</dd></div>
+            <div><dt>Compressed frames</dt><dd id="st-comp">0 %</dd></div>
+            <div><dt>Mean payload</dt><dd id="st-payload">0 B</dd></div>
+            <div class="stat--warn"><dt>Entropy alerts</dt><dd id="st-entropy">0</dd></div>
+          </dl>
+        </section>
+
+        <section class="card" aria-labelledby="res-title">
+          <div class="section-head">
+            <h3 id="res-title">Resilience core</h3>
+            <button type="button" class="info-btn" data-modal="breaker" aria-label="Trade-offs: circuit breaker and write-ahead log">i</button>
+          </div>
+          <ul class="breaker" aria-label="Circuit breaker state">
+            <li class="is-closed" id="br-closed" aria-current="true">CLOSED</li>
+            <li class="is-open" id="br-open" aria-current="false">OPEN</li>
+            <li class="is-half" id="br-half" aria-current="false">HALF_OPEN</li>
+          </ul>
+          <dl class="stat-list">
+            <div><dt>Ring buffer</dt><dd id="st-ring">0 / 16,384</dd></div>
+            <div class="stat--warn"><dt>WAL pending</dt><dd id="st-wal">0</dd></div>
+            <div class="stat--good"><dt>Rows written live</dt><dd id="st-live">0</dd></div>
+            <div class="stat--good"><dt>Rows replayed from WAL</dt><dd id="st-replayed">0</dd></div>
+            <div><dt>Duplicates absorbed</dt><dd id="st-dups">0</dd></div>
+            <div class="stat--bad"><dt>Breaker opens</dt><dd id="st-opens">0</dd></div>
+          </dl>
+          <p class="hint" id="st-dbmode">Storage: --</p>
+        </section>
+
+        <section class="card span-2" aria-labelledby="anom-title">
+          <div class="section-head">
+            <h3 id="anom-title">Security anomalies</h3>
+            <button type="button" class="info-btn" data-modal="entropy" aria-label="Trade-offs: Miller-Madow entropy anomaly detection">i</button>
+          </div>
+          <section class="table-wrap" aria-labelledby="anom-caption" tabindex="0">
+            <table class="feed-table">
+              <caption id="anom-caption">Newest first <small>Grouped per second. Stage 1 = pre-auth guard, Stage 2 = FEC and crypto, Stage 3 = semantic entropy.</small></caption>
+              <thead>
+                <tr><th scope="col">Time</th><th scope="col">Stage</th><th scope="col">Type</th><th scope="col">Severity</th><th scope="col">Node</th><th scope="col">Count</th><th scope="col">Detail</th></tr>
+              </thead>
+              <tbody id="anom-body"><tr><td colspan="7">No anomalies yet.</td></tr></tbody>
+            </table>
+          </section>
+        </section>
+
+        <section class="card span-2" aria-labelledby="cmd-title">
+          <div class="section-head">
+            <h3 id="cmd-title">Signed downlink commands</h3>
+            <button type="button" class="info-btn" data-modal="sis" aria-label="Trade-offs: Edge safety instrumented system">i</button>
+          </div>
+          <section class="table-wrap" aria-labelledby="cmd-caption" tabindex="0">
+            <table class="feed-table">
+              <caption id="cmd-caption">Commands and Edge SIS verdicts <small>Each attempt is a fresh AES-256-GCM frame (key 2); the RTU answers with a signed ACK over the noisy uplink.</small></caption>
+              <thead>
+                <tr><th scope="col">Time</th><th scope="col">Command</th><th scope="col">Target</th><th scope="col">Role</th><th scope="col">Tries</th><th scope="col">Verdict</th><th scope="col">Latency</th></tr>
+              </thead>
+              <tbody id="cmd-body"><tr><td colspan="7">No commands yet.</td></tr></tbody>
+            </table>
+          </section>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p>EcoGrid Sentinel v2.0 · 6-course capstone · University of Babylon, College of IT</p>
+      <p>Simulated microgrid. Not connected to real campus equipment.</p>
+    </div>
+  </footer>
+
+  <script src="js/topology.generated.js"></script>
+  <script src="js/codec-twin.js"></script>
+  <script src="js/app.js"></script>
+  <script src="js/chaos-and-modals.js"></script>
+</body>
+</html>

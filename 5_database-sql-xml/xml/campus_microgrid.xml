@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  EcoGrid Sentinel v2.0 - HelioGrid Campus Microgrid manifest (University of Babylon, Hillah campus pilot).
+  THIS FILE IS THE SINGLE SOURCE OF TRUTH. Edit it, then run:  python tools/sync_topology.py
+  which validates it against microgrid_schema.xsd and regenerates the C++ header, Java codebook,
+  SQL seed, browser topology script and shared/test_vectors.json.
+-->
+<EcoGridTopology xmlns="urn:ecogrid:sentinel:v2"
+                 xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                 xsi:schemaLocation="urn:ecogrid:sentinel:v2 microgrid_schema.xsd">
+  <Metadata>
+    <SystemName>EcoGrid Sentinel v2.0 (HelioGrid Campus Microgrid)</SystemName>
+    <ProtocolVersion>2.0</ProtocolVersion>
+    <CodecVersion>codec_v1</CodecVersion>
+    <TotalSolarKwp>540.0</TotalSolarKwp>
+    <TotalBatteryKwh>1000.0</TotalBatteryKwh>
+    <MaxBatteryDoDPercent>80.0</MaxBatteryDoDPercent>
+    <MinBatterySoCPercent>20.0</MinBatterySoCPercent>
+    <AmbientMaxTempC>50.0</AmbientMaxTempC>
+  </Metadata>
+
+  <NetworkZones>
+    <Zone id="ZONE_OT"  role="OT_FIELD"      vlan="10" ipv4Cidr="10.0.1.0/24" ipv6Cidr="fd00:ec0:1::/64" iec62443Level="SL-3"/>
+    <Zone id="ZONE_DMZ" role="DMZ_GATEWAY"   vlan="20" ipv4Cidr="10.0.2.0/24" ipv6Cidr="fd00:ec0:2::/64" iec62443Level="SL-3"/>
+    <Zone id="ZONE_IT"  role="IT_ENTERPRISE" vlan="30" ipv4Cidr="10.0.3.0/24" ipv6Cidr="fd00:ec0:3::/64" iec62443Level="SL-2"/>
+  </NetworkZones>
+
+  <Nodes>
+    <Node numericId="0"  code="S1" sector="SOLAR_BANK"     state="ACTIVE"      zoneRef="ZONE_OT" ipAddress="10.0.1.11" ipv6Address="fd00:ec0:1::11">
+      <DisplayName>North Array Alpha</DisplayName><CapacityValue>135.0</CapacityValue><CapacityUnit>kWp</CapacityUnit>
+      <SafetyLimits maxTempC="68.0" edgeInterlockLocked="false"/>
+    </Node>
+    <Node numericId="1"  code="S2" sector="SOLAR_BANK"     state="ACTIVE"      zoneRef="ZONE_OT" ipAddress="10.0.1.12" ipv6Address="fd00:ec0:1::12">
+      <DisplayName>North Array Beta</DisplayName><CapacityValue>135.0</CapacityValue><CapacityUnit>kWp</CapacityUnit>
+      <SafetyLimits maxTempC="68.0" edgeInterlockLocked="false"/>
+    </Node>
+    <Node numericId="2"  code="S3" sector="SOLAR_BANK"     state="ACTIVE"      zoneRef="ZONE_OT" ipAddress="10.0.1.13" ipv6Address="fd00:ec0:1::13">
+      <DisplayName>South Rooftop Gamma</DisplayName><CapacityValue>135.0</CapacityValue><CapacityUnit>kWp</CapacityUnit>
+      <SafetyLimits maxTempC="68.0" edgeInterlockLocked="false"/>
+    </Node>
+    <Node numericId="3"  code="S4" sector="SOLAR_BANK"     state="ACTIVE"      zoneRef="ZONE_OT" ipAddress="10.0.1.14" ipv6Address="fd00:ec0:1::14">
+      <DisplayName>West Canopy Delta</DisplayName><CapacityValue>135.0</CapacityValue><CapacityUnit>kWp</CapacityUnit>
+      <SafetyLimits maxTempC="68.0" edgeInterlockLocked="false"/>
+    </Node>
+
+    <Node numericId="4"  code="B1" sector="BATTERY_VAULT"  state="ACTIVE"      zoneRef="ZONE_OT" ipAddress="10.0.1.21" ipv6Address="fd00:ec0:1::21">
+      <DisplayName>LiFePO4 Vault Bank 1</DisplayName><CapacityValue>250.0</CapacityValue><CapacityUnit>kWh</CapacityUnit>
+      <SafetyLimits maxTempC="50.0" minSoCPercent="20.0" maxDoDPercent="80.0" edgeInterlockLocked="false"/>
+    </Node>
+    <Node numericId="5"  code="B2" sector="BATTERY_VAULT"  state="ACTIVE"      zoneRef="ZONE_OT" ipAddress="10.0.1.22" ipv6Address="fd00:ec0:1::22">
+      <DisplayName>LiFePO4 Vault Bank 2</DisplayName><CapacityValue>250.0</CapacityValue><CapacityUnit>kWh</CapacityUnit>
+      <SafetyLimits maxTempC="50.0" minSoCPercent="20.0" maxDoDPercent="80.0" edgeInterlockLocked="false"/>
+    </Node>
+    <Node numericId="6"  code="B3" sector="BATTERY_VAULT"  state="ACTIVE"      zoneRef="ZONE_OT" ipAddress="10.0.1.23" ipv6Address="fd00:ec0:1::23">
+      <DisplayName>LiFePO4 Vault Bank 3</DisplayName><CapacityValue>250.0</CapacityValue><CapacityUnit>kWh</CapacityUnit>
+      <SafetyLimits maxTempC="50.0" minSoCPercent="20.0" maxDoDPercent="80.0" edgeInterlockLocked="false"/>
+    </Node>
+    <Node numericId="7"  code="B4" sector="BATTERY_VAULT"  state="ACTIVE"      zoneRef="ZONE_OT" ipAddress="10.0.1.24" ipv6Address="fd00:ec0:1::24">
+      <DisplayName>LiFePO4 Vault Bank 4</DisplayName><CapacityValue>250.0</CapacityValue><CapacityUnit>kWh</CapacityUnit>
+      <SafetyLimits maxTempC="50.0" minSoCPercent="20.0" maxDoDPercent="80.0" edgeInterlockLocked="false"/>
+    </Node>
+
+    <Node numericId="8"  code="F1" sector="FILTRATION_BAY" state="ACTIVE"      zoneRef="ZONE_OT" ipAddress="10.0.1.31" ipv6Address="fd00:ec0:1::31">
+      <DisplayName>HEPA/RO Filtration Bay 1</DisplayName><CapacityValue>120.0</CapacityValue><CapacityUnit>kW_load</CapacityUnit>
+      <SafetyLimits maxTempC="52.0" maxPm25UgM3="180.0" maxTdsPpm="350.0" edgeInterlockLocked="false"/>
+    </Node>
+    <Node numericId="9"  code="F2" sector="FILTRATION_BAY" state="MAINTENANCE" zoneRef="ZONE_OT" ipAddress="10.0.1.32" ipv6Address="fd00:ec0:1::32">
+      <DisplayName>HEPA/RO Filtration Bay 2 (LOTO Locked)</DisplayName><CapacityValue>120.0</CapacityValue><CapacityUnit>kW_load</CapacityUnit>
+      <SafetyLimits maxTempC="52.0" maxPm25UgM3="180.0" maxTdsPpm="350.0" edgeInterlockLocked="true"/>
+    </Node>
+    <Node numericId="10" code="F3" sector="FILTRATION_BAY" state="ACTIVE"      zoneRef="ZONE_OT" ipAddress="10.0.1.33" ipv6Address="fd00:ec0:1::33">
+      <DisplayName>HEPA/RO Filtration Bay 3</DisplayName><CapacityValue>120.0</CapacityValue><CapacityUnit>kW_load</CapacityUnit>
+      <SafetyLimits maxTempC="52.0" maxPm25UgM3="180.0" maxTdsPpm="350.0" edgeInterlockLocked="false"/>
+    </Node>
+    <Node numericId="11" code="F4" sector="FILTRATION_BAY" state="ACTIVE"      zoneRef="ZONE_OT" ipAddress="10.0.1.34" ipv6Address="fd00:ec0:1::34">
+      <DisplayName>HEPA/RO Filtration Bay 4</DisplayName><CapacityValue>120.0</CapacityValue><CapacityUnit>kW_load</CapacityUnit>
+      <SafetyLimits maxTempC="52.0" maxPm25UgM3="180.0" maxTdsPpm="350.0" edgeInterlockLocked="false"/>
+    </Node>
+  </Nodes>
+</EcoGridTopology>

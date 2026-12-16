@@ -1,0 +1,19 @@
+# ---- compiled outputs (rebuilt by run_local_demo.ps1, CMake and Maven)
+1_edge-cpp/build/
+4_middleware-java/target/
+4_middleware-java/build/
+*.class
+
+# ---- Python cache
+__pycache__/
+*.pyc
+
+# ---- runtime logs, WAL segments and temp files
+*.log
+*.wal
+*.tmp
+# demo runner state: gateway WAL + boot epoch, RTU boot epoch, logs, JSON reports
+var/
+
+# ---- local secrets (real AES keys, DB password, API token)
+.env

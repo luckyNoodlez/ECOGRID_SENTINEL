@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="EcoGrid Sentinel architecture: the six-course system, the 48-byte authenticated wire frame, node specifications, IEC 62443 zones, an in-browser codec self-test and the WCAG 2.2 AA report.">
+  <title>Architecture · EcoGrid Sentinel NOC</title>
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/style.css">
+  <script src="js/theme-init.js"></script>
+</head>
+<body data-page="architecture">
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="index.html">
+        <svg viewBox="0 0 32 32" aria-hidden="true" focusable="false"><circle cx="16" cy="16" r="7" fill="#f59e0b"/><g stroke="#f59e0b" stroke-width="2.5" stroke-linecap="round"><path d="M16 2v4M16 26v4M2 16h4M26 16h4M6 6l3 3M23 23l3 3M6 26l3-3M23 9l3-3"/></g></svg>
+        <span>EcoGrid Sentinel <small>HelioGrid Campus Microgrid NOC</small></span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="zones.html">Zones</a></li>
+          <li><a href="reserve.html">Reserve</a></li>
+          <li><a href="architecture.html" aria-current="page">Architecture</a></li>
+        </ul>
+      </nav>
+      <p class="mode-badge" id="mode-badge" data-mode="twin" role="status">Digital Twin</p>
+      <button type="button" class="theme-toggle" id="theme-toggle" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M21 14.5A9 9 0 0 1 9.5 3a9 9 0 1 0 11.5 11.5z"/></svg>
+        <span class="theme-toggle-label">Dark theme</span>
+      </button>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="container page-intro" aria-labelledby="page-title">
+      <span class="eyebrow">System reference · WCAG 2.2 AA report</span>
+      <h1 id="page-title">Architecture &amp; accessibility</h1>
+      <p>How EcoGrid Sentinel joins six university courses into one distributed SCADA system: what each layer does, the exact bytes on the wire, the safety limits every layer enforces, and how every page of this NOC meets WCAG 2.2 Level AA. One XML manifest, validated against an XSD, is the single source of truth for the C++ RTU, the Java gateway, the SQL seed and this site.</p>
+    </section>
+
+    <section class="container section" aria-labelledby="stack-title">
+      <h2 id="stack-title">Six courses, one system</h2>
+      <ul class="course-grid">
+        <li class="card">
+          <h3>1 · C++17 edge RTU</h3>
+          <p><code>1_edge-cpp/</code>: 12 threaded RTUs with a shared physics model, packed <code>RtuFrame48</code>, self-contained AES-256-GCM, Hamming(7,4) and an RF bit-error injector after FEC and before <code>sendto()</code>. The Edge SIS checks every downlink command.</p>
+        </li>
+        <li class="card">
+          <h3>2 · Information theory and coding</h3>
+          <p><code>2_coding-infotheory/</code>: the static canonical Huffman codebook for 5-field deltas, Hamming(7,4) BER curves (64.9 % frame survival at 1.5 % BER against 0.30 % without FEC) and the Miller-Madow entropy detector.</p>
+        </li>
+        <li class="card">
+          <h3>3 · Internet architecture</h3>
+          <p><code>3_network-cisco/</code>: IEC 62443 zones and conduits as Cisco zone-based firewall policy and extended ACLs for IPv4 and IPv6 ULA, with a 28-flow allow and deny matrix.</p>
+        </li>
+        <li class="card">
+          <h3>4 · Java 17 DMZ gateway</h3>
+          <p><code>4_middleware-java/</code>: the four-stage ingest pipeline, circuit breaker with a 16,384-slot priority ring and fsync'd write-ahead log, the signed command bus with ARQ, and the REST + SSE API this site uses.</p>
+        </li>
+        <li class="card">
+          <h3>5 · Database systems</h3>
+          <p><code>5_database-sql-xml/</code>: a PostgreSQL 16 schema in third normal form, idempotent batch ingest keyed on <code>(node_id, boot_epoch, seq_nonce)</code>, the <code>FOR UPDATE</code> reservation lock, JSONB audit triggers, and the XSD + XPath toolkit.</p>
+        </li>
+        <li class="card">
+          <h3>6 · Webpage design</h3>
+          <p><code>6_noc-web/</code>: the HelioGrid portal upgraded into this NOC. Plain HTML, CSS and classic scripts with no frameworks or CDNs, so it opens from <code>file://</code> and also runs under the gateway's strict Content-Security-Policy.</p>
+        </li>
+      </ul>
+    </section>
+
+    <section class="container section" aria-labelledby="wire-title">
+      <h2 id="wire-title">The wire pipeline</h2>
+      <div class="panel-grid">
+        <div class="card">
+          <h3>Uplink, in order</h3>
+          <ol class="pipeline-steps">
+            <li>Quantise to five int16 fields (×10), then take deltas from the key frame (every 8th frame is a key frame).</li>
+            <li>Static canonical Huffman coding (31 delta symbols + escape), or the 10-byte raw fields if coding does not save space.</li>
+            <li>Zero-pad into a fixed 12-byte slot, so frame size never leaks the payload length.</li>
+            <li>AES-256-GCM over the slot with the 16-byte header as AAD and a 96-bit IV rebuilt from it: node ‖ key ‖ boot epoch ‖ sequence ‖ timestamp.</li>
+            <li>CRC-32 (IEEE 802.3) over bytes 0–43.</li>
+            <li>Hamming(7,4): 96 nibbles → 672 bits = 84 bytes on the wire.</li>
+            <li>RF channel noise (Chaos #2), then UDP to the gateway on port 5001.</li>
+          </ol>
+          <p class="hint">The gateway reverses it: token bucket and length check, Hamming repair, CRC-32, header check, 64-slot anti-replay, GCM verify, Huffman decode, entropy, then the breaker and WAL.</p>
+        </div>
+        <section class="table-wrap" aria-labelledby="frame-caption" tabindex="0">
+          <table>
+            <caption id="frame-caption">RtuFrame48 layout <small>Packed, big-endian, static_assert(sizeof == 48).</small></caption>
+            <thead><tr><th scope="col">Offset</th><th scope="col">Bytes</th><th scope="col">Field</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">0x00</th><td class="num">2</td><td>magic 0x4847 ("HG")</td></tr>
+              <tr><th scope="row">0x02</th><td class="num">1</td><td>version 0x01 + flags: 0x10 compressed, 0x20 critical, 0x40 command, 0x80 interlock</td></tr>
+              <tr><th scope="row">0x03</th><td class="num">1</td><td>node_id 0–11</td></tr>
+              <tr><th scope="row">0x04</th><td class="num">2</td><td>boot_epoch (persisted, so a reboot never reuses a GCM IV)</td></tr>
+              <tr><th scope="row">0x06</th><td class="num">4</td><td>seq_nonce</td></tr>
+              <tr><th scope="row">0x0A</th><td class="num">4</td><td>unix_ts</td></tr>
+              <tr><th scope="row">0x0E</th><td class="num">1</td><td>payload_len 1–12</td></tr>
+              <tr><th scope="row">0x0F</th><td class="num">1</td><td>key_id: 1 uplink, 2 downlink</td></tr>
+              <tr><th scope="row">0x10</th><td class="num">12</td><td>ciphertext</td></tr>
+              <tr><th scope="row">0x1C</th><td class="num">16</td><td>GCM tag</td></tr>
+              <tr><th scope="row">0x2C</th><td class="num">4</td><td>CRC-32 over bytes 0–43</td></tr>
+            </tbody>
+          </table>
+        </section>
+      </div>
+    </section>
+
+    <section class="container section" aria-labelledby="selftest-title">
+      <div class="section-head">
+        <h2 id="selftest-title">In-browser codec self-test</h2>
+        <button type="button" class="btn" id="run-selftest">Run the golden vectors</button>
+      </div>
+      <p class="muted">The Digital Twin carries its own JavaScript AES-256-GCM, CRC-32, Hamming(7,4) and Huffman code. This test runs the same <code>shared/test_vectors.json</code> cases that the C++ and Java test suites assert, plus the NIST FIPS-197 and GCM test case 16 answers, and compares the GCM output with the browser's built-in WebCrypto.</p>
+      <p class="selftest-summary" id="selftest-summary" role="status" aria-live="polite">Not run yet.</p>
+      <section class="table-wrap" aria-labelledby="selftest-caption" tabindex="0">
+        <table>
+          <caption id="selftest-caption">Golden vector results <small>Frame vectors, then entropy vectors.</small></caption>
+          <thead><tr><th scope="col">Vector</th><th scope="col">Case</th><th scope="col">Decoder status</th><th scope="col">Bits repaired</th><th scope="col">Result</th></tr></thead>
+          <tbody id="selftest-body"><tr><td colspan="5">Press "Run the golden vectors".</td></tr></tbody>
+        </table>
+      </section>
+    </section>
+
+    <section class="container section" aria-labelledby="table-title">
+      <h2 id="table-title">Node specification table</h2>
+      <section class="table-wrap" aria-labelledby="spec-caption" tabindex="0">
+        <table>
+          <caption id="spec-caption">The 12 HelioGrid nodes from campus_microgrid.xml <small>Safety limits are enforced at the edge (SIS), in the gateway, and by CHECK constraints in PostgreSQL. Scroll sideways on small screens.</small></caption>
+          <thead>
+            <tr>
+              <th scope="col">Node</th>
+              <th scope="col">Zone</th>
+              <th scope="col">Name</th>
+              <th scope="col">Rated capacity</th>
+              <th scope="col">Safety limits</th>
+              <th scope="col">IPv4 / IPv6 ULA</th>
+              <th scope="col">Initial state</th>
+            </tr>
+          </thead>
+          <tbody id="spec-body">
+            <tr><th scope="row">S1</th><td><span class="zone-tag zone-tag--SolarBank">SolarBank</span></td><td>North Array Alpha</td><td class="num">135 kWp</td><td>temp ≤ 68 °C</td><td class="mono-wrap">10.0.1.11<br>fd00:ec0:1::11</td><td>ACTIVE</td></tr>
+            <tr><th scope="row">S2</th><td><span class="zone-tag zone-tag--SolarBank">SolarBank</span></td><td>North Array Beta</td><td class="num">135 kWp</td><td>temp ≤ 68 °C</td><td class="mono-wrap">10.0.1.12<br>fd00:ec0:1::12</td><td>ACTIVE</td></tr>
+            <tr><th scope="row">S3</th><td><span class="zone-tag zone-tag--SolarBank">SolarBank</span></td><td>South Rooftop Gamma</td><td class="num">135 kWp</td><td>temp ≤ 68 °C</td><td class="mono-wrap">10.0.1.13<br>fd00:ec0:1::13</td><td>ACTIVE</td></tr>
+            <tr><th scope="row">S4</th><td><span class="zone-tag zone-tag--SolarBank">SolarBank</span></td><td>West Canopy Delta</td><td class="num">135 kWp</td><td>temp ≤ 68 °C</td><td class="mono-wrap">10.0.1.14<br>fd00:ec0:1::14</td><td>ACTIVE</td></tr>
+            <tr><th scope="row">B1</th><td><span class="zone-tag zone-tag--BatteryVault">BatteryVault</span></td><td>LiFePO4 Vault Bank 1</td><td class="num">250 kWh</td><td>temp ≤ 50 °C, SoC ≥ 20 % (DoD ≤ 80 %)</td><td class="mono-wrap">10.0.1.21<br>fd00:ec0:1::21</td><td>ACTIVE</td></tr>
+            <tr><th scope="row">B2</th><td><span class="zone-tag zone-tag--BatteryVault">BatteryVault</span></td><td>LiFePO4 Vault Bank 2</td><td class="num">250 kWh</td><td>temp ≤ 50 °C, SoC ≥ 20 % (DoD ≤ 80 %)</td><td class="mono-wrap">10.0.1.22<br>fd00:ec0:1::22</td><td>ACTIVE</td></tr>
+            <tr><th scope="row">B3</th><td><span class="zone-tag zone-tag--BatteryVault">BatteryVault</span></td><td>LiFePO4 Vault Bank 3</td><td class="num">250 kWh</td><td>temp ≤ 50 °C, SoC ≥ 20 % (DoD ≤ 80 %)</td><td class="mono-wrap">10.0.1.23<br>fd00:ec0:1::23</td><td>ACTIVE</td></tr>
+            <tr><th scope="row">B4</th><td><span class="zone-tag zone-tag--BatteryVault">BatteryVault</span></td><td>LiFePO4 Vault Bank 4</td><td class="num">250 kWh</td><td>temp ≤ 50 °C, SoC ≥ 20 % (DoD ≤ 80 %)</td><td class="mono-wrap">10.0.1.24<br>fd00:ec0:1::24</td><td>ACTIVE</td></tr>
+            <tr><th scope="row">F1</th><td><span class="zone-tag zone-tag--FiltrationBay">FiltrationBay</span></td><td>HEPA/RO Filtration Bay 1</td><td class="num">120 kW</td><td>temp ≤ 52 °C, PM2.5 ≤ 180 µg/m³, TDS ≤ 350 ppm</td><td class="mono-wrap">10.0.1.31<br>fd00:ec0:1::31</td><td>ACTIVE</td></tr>
+            <tr><th scope="row">F2</th><td><span class="zone-tag zone-tag--FiltrationBay">FiltrationBay</span></td><td>HEPA/RO Filtration Bay 2 (LOTO Locked)</td><td class="num">120 kW</td><td>temp ≤ 52 °C, PM2.5 ≤ 180 µg/m³, TDS ≤ 350 ppm</td><td class="mono-wrap">10.0.1.32<br>fd00:ec0:1::32</td><td>MAINTENANCE · interlock locked</td></tr>
+            <tr><th scope="row">F3</th><td><span class="zone-tag zone-tag--FiltrationBay">FiltrationBay</span></td><td>HEPA/RO Filtration Bay 3</td><td class="num">120 kW</td><td>temp ≤ 52 °C, PM2.5 ≤ 180 µg/m³, TDS ≤ 350 ppm</td><td class="mono-wrap">10.0.1.33<br>fd00:ec0:1::33</td><td>ACTIVE</td></tr>
+            <tr><th scope="row">F4</th><td><span class="zone-tag zone-tag--FiltrationBay">FiltrationBay</span></td><td>HEPA/RO Filtration Bay 4</td><td class="num">120 kW</td><td>temp ≤ 52 °C, PM2.5 ≤ 180 µg/m³, TDS ≤ 350 ppm</td><td class="mono-wrap">10.0.1.34<br>fd00:ec0:1::34</td><td>ACTIVE</td></tr>
+          </tbody>
+        </table>
+      </section>
+      <p class="hint table-note">F2 starts in MAINTENANCE with the edge interlock locked (lockout-tagout), so it cannot be started or booked.</p>
+    </section>
+
+    <section class="container section" aria-labelledby="zones-title">
+      <h2 id="zones-title">IEC 62443 zones and conduits</h2>
+      <section class="table-wrap" aria-labelledby="zones-caption" tabindex="0">
+        <table>
+          <caption id="zones-caption">Dual-stack zones <small>Only the listed conduits are open; everything else is denied and logged.</small></caption>
+          <thead><tr><th scope="col">Zone</th><th scope="col">VLAN</th><th scope="col">IPv4</th><th scope="col">IPv6 ULA</th><th scope="col">Security level</th><th scope="col">Allowed conduits</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">ZONE_OT</th><td class="num">10</td><td>10.0.1.0/24</td><td>fd00:ec0:1::/64</td><td>SL-3</td><td>RTUs → gateway UDP 5001 only</td></tr>
+            <tr><th scope="row">ZONE_DMZ</th><td class="num">20</td><td>10.0.2.0/24</td><td>fd00:ec0:2::/64</td><td>SL-3</td><td>Gateway → RTUs UDP 5002 (commands); gateway → database TCP 5432</td></tr>
+            <tr><th scope="row">ZONE_IT</th><td class="num">30</td><td>10.0.3.0/24</td><td>fd00:ec0:3::/64</td><td>SL-2</td><td>NOC → gateway TCP 8443 (REST + SSE); never directly to OT</td></tr>
+          </tbody>
+        </table>
+      </section>
+    </section>
+
+    <section class="container section" aria-labelledby="contrast-title">
+      <h2 id="contrast-title">Colour contrast evidence</h2>
+      <section class="table-wrap" aria-labelledby="contrast-caption" tabindex="0">
+        <table>
+          <caption id="contrast-caption">Measured contrast ratios <small>Against the card surface and the inner panel surface (surface-2). WCAG AA needs 4.5:1 for text and 3:1 for control borders.</small></caption>
+          <thead>
+            <tr>
+              <th scope="col">Token</th>
+              <th scope="col">Used for</th>
+              <th scope="col">Light: card / panel</th>
+              <th scope="col">Dark: card / panel</th>
+              <th scope="col">Result</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">--text</th><td>Body text</td><td class="num">16.32 / 13.59</td><td class="num">14.56 / 12.69</td><td>Pass (AAA)</td></tr>
+            <tr><th scope="row">--muted</th><td>Hints, notes</td><td class="num">7.56 / 6.29</td><td class="num">8.12 / 7.08</td><td>Pass</td></tr>
+            <tr><th scope="row">--primary</th><td>Links, buttons</td><td class="num">6.70 / 5.58</td><td class="num">8.28 / 7.22</td><td>Pass</td></tr>
+            <tr><th scope="row">--solar</th><td>Solar labels</td><td class="num">6.81 / 5.67</td><td class="num">10.20 / 8.89</td><td>Pass</td></tr>
+            <tr><th scope="row">--battery</th><td>Battery labels, twin badge</td><td class="num">6.36 / 5.29</td><td class="num">11.51 / 10.04</td><td>Pass</td></tr>
+            <tr><th scope="row">--filter</th><td>Filtration labels</td><td class="num">7.10 / 5.91</td><td class="num">9.22 / 8.04</td><td>Pass</td></tr>
+            <tr><th scope="row">--ok</th><td>Live badge, approved verdicts</td><td class="num">7.13 / 5.94</td><td class="num">12.13 / 10.57</td><td>Pass</td></tr>
+            <tr><th scope="row">--warn</th><td>Warnings, HALF_OPEN</td><td class="num">6.80 / 5.66</td><td class="num">11.81 / 10.30</td><td>Pass</td></tr>
+            <tr><th scope="row">--danger</th><td>Errors, OPEN breaker, chaos</td><td class="num">6.47 / 5.39</td><td class="num">8.97 / 7.82</td><td>Pass</td></tr>
+            <tr><th scope="row">--border</th><td>Input borders</td><td class="num">4.83 / 4.02</td><td class="num">5.17 / 4.51</td><td>Pass (3:1)</td></tr>
+          </tbody>
+        </table>
+      </section>
+    </section>
+
+    <section class="container section" aria-labelledby="wcag-title">
+      <div class="section-head">
+        <h2 id="wcag-title">WCAG 2.2 AA compliance report</h2>
+        <div class="toolbar toolbar--inline">
+          <button type="button" class="btn btn--ghost" id="expand-all" aria-controls="wcag-accordion">Expand all</button>
+          <button type="button" class="btn btn--ghost" id="collapse-all" aria-controls="wcag-accordion">Collapse all</button>
+        </div>
+      </div>
+      <p class="muted" id="accordion-status" role="status">0 of 12 sections open.</p>
+
+      <div class="accordion" id="wcag-accordion">
+        <details>
+          <summary><span class="sc">1.1.1</span> Non-text content</summary>
+          <div class="panel"><p>The power-flow diagram is an inline SVG with <code>role="img"</code>, a <code>&lt;title&gt;</code> and a <code>&lt;desc&gt;</code>. Its live numbers are repeated in the "Flow readings" list. Each (i) button has an accessible name that says which trade-off it opens. Decorative icons use <code>aria-hidden="true"</code>.</p></div>
+        </details>
+        <details>
+          <summary><span class="sc">1.3.1</span> Info and relationships</summary>
+          <div class="panel">
+            <ul>
+              <li>Landmarks on every page: <code>header</code>, <code>nav</code>, <code>main</code>, <code>section</code>, <code>aside</code>, <code>footer</code>.</li>
+              <li>Every form control has a <code>&lt;label for&gt;</code>; radio and checkbox groups sit in a <code>&lt;fieldset&gt;</code> with a <code>&lt;legend&gt;</code>.</li>
+              <li>Pipeline counters are a description list (<code>&lt;dl&gt;</code>), and the anomaly and command feeds are tables with captions and <code>scope</code>.</li>
+            </ul>
+          </div>
+        </details>
+        <details>
+          <summary><span class="sc">1.4.1</span> Use of colour</summary>
+          <div class="panel"><p>Status is never shown by colour alone. Status pills carry a word and a shape (circle, diamond, square); the breaker strip marks the current state with <code>aria-current</code> and a border; the data-source badge says "Live gateway" or "Digital Twin" and uses a round or square marker.</p></div>
+        </details>
+        <details>
+          <summary><span class="sc">1.4.3 · 1.4.11</span> Contrast</summary>
+          <div class="panel"><p>Every text token reaches at least 5.29:1 on both surfaces in both themes, and control borders reach at least 4.02:1 (see the table above).</p></div>
+        </details>
+        <details>
+          <summary><span class="sc">1.4.10</span> Reflow</summary>
+          <div class="panel"><p>The layout is mobile-first and tested at 375 px and 1280 px. Grids use <code>repeat(auto-fit, minmax(…))</code>; only wide data tables scroll sideways, inside a keyboard-focusable region. Modals are at most the viewport width minus 2 rem and scroll inside.</p></div>
+        </details>
+        <details>
+          <summary><span class="sc">2.1.1 · 2.1.2</span> Keyboard and no keyboard trap</summary>
+          <div class="panel"><p>Every control is a native button, link or form field. The zone tabs follow the ARIA tabs pattern. Trade-off modals use the native <code>&lt;dialog&gt;</code> element with <code>showModal()</code>: focus moves into the dialog, Escape or the Close button closes it, and focus returns to the (i) button that opened it.</p></div>
+        </details>
+        <details>
+          <summary><span class="sc">2.2.2</span> Pause, stop, hide</summary>
+          <div class="panel"><p>The animated power flow has a "Pause flow animation" button, and the choice is remembered. If the operating system asks for reduced motion, the animation does not start. Live counters update in place without moving focus, and the busy feeds are not live regions.</p></div>
+        </details>
+        <details>
+          <summary><span class="sc">2.4.1 · 2.4.7 · 2.4.11</span> Bypass blocks, focus visible, focus not obscured</summary>
+          <div class="panel"><p>A "Skip to main content" link is first on every page. All focusable elements show a 3 px <code>:focus-visible</code> outline. Nothing sticks over the page, so a focused control is never hidden behind a banner; the modal header is the only sticky element, inside its own scroll area.</p></div>
+        </details>
+        <details>
+          <summary><span class="sc">2.5.8</span> Target size (minimum)</summary>
+          <div class="panel"><p>Buttons, tabs, links in the navigation and (i) triggers are at least 44 × 44 CSS pixels, well above the 24 × 24 minimum.</p></div>
+        </details>
+        <details>
+          <summary><span class="sc">3.3.1 · 3.3.2 · 3.3.3</span> Error identification, labels, suggestions</summary>
+          <div class="panel"><p>The reservation form shows a message under each field, sets <code>aria-invalid="true"</code> and links it with <code>aria-describedby</code>. On submit, an error summary lists every problem with a link to the field. Database rule failures (EG001–EG005) come back as plain sentences that say what to change.</p></div>
+        </details>
+        <details>
+          <summary><span class="sc">3.3.7</span> Redundant entry</summary>
+          <div class="panel"><p>After a booking, the requester ID and email stay filled in, so a second booking in the same session does not ask for them again.</p></div>
+        </details>
+        <details>
+          <summary><span class="sc">4.1.2 · 4.1.3</span> Name, role, value and status messages</summary>
+          <div class="panel"><p>Toggles (theme, dust storm, database blackout, flood) use <code>aria-pressed</code>; tabs expose <code>role="tab"</code> and <code>aria-selected</code>. Chaos results, Edge SIS verdicts, data-source changes and form results are announced through <code>role="status"</code> regions without moving focus.</p></div>
+        </details>
+      </div>
+    </section>
+
+    <section class="container section" aria-labelledby="audit-title">
+      <h2 id="audit-title">Security lessons carried into the NOC</h2>
+      <section class="table-wrap" aria-labelledby="audit-caption" tabindex="0">
+        <table>
+          <caption id="audit-caption">Audit findings and how EcoGrid Sentinel avoids them</caption>
+          <thead>
+            <tr><th scope="col">Finding</th><th scope="col">Category</th><th scope="col">Practice</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">1 · Missing labels</th><td>Accessibility</td><td>Visible <code>&lt;label for&gt;</code> on every field; placeholders are never used as labels.</td></tr>
+            <tr><th scope="row">2 · Low contrast hint</th><td>Accessibility</td><td>Hint text <code>#4b5563</code>, links <code>#1d4ed8</code>, all pairs measured.</td></tr>
+            <tr><th scope="row">3 · Inline script and style</th><td>Security</td><td>No inline code at all, so the gateway can send <code>script-src 'self'; style-src 'self'</code>.</td></tr>
+            <tr><th scope="row">4 · Open CORS</th><td>Security</td><td>The gateway allows only <code>file://</code> (origin <code>null</code>) and localhost development origins; any other origin gets 403.</td></tr>
+            <tr><th scope="row">5 · GET for changes</th><td>Security</td><td>Reservations, commands and chaos triggers are POST only, with a 16 KiB body limit and an optional <code>X-EcoGrid-Token</code>.</td></tr>
+            <tr><th scope="row">6 · Trusting the client</th><td>Security</td><td>Every rule the form checks is checked again by <code>reserve_resource()</code> under a row lock, and every command is checked again by the Edge SIS.</td></tr>
+          </tbody>
+        </table>
+      </section>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p>EcoGrid Sentinel v2.0 · 6-course capstone · University of Babylon, College of IT</p>
+      <p>Simulated microgrid. Not connected to real campus equipment.</p>
+    </div>
+  </footer>
+
+  <script src="js/topology.generated.js"></script>
+  <script src="js/codec-twin.js"></script>
+  <script src="js/app.js"></script>
+  <script src="js/chaos-and-modals.js"></script>
+</body>
+</html>

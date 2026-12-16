@@ -1,0 +1,169 @@
+# =====================================================================================================
+# EcoGrid Sentinel v2.0 - HelioGrid Campus Microgrid, IEC 62443 zones & conduits on one laptop
+#
+#   docker compose up --build            # builds + self-tests every image, then starts the stack
+#   open http://localhost:8443           # NOC served by the DMZ gateway (live SSE, strict CSP)
+#   open http://localhost:8080           # the same NOC from the IT-zone web server (talks to :8443 via CORS)
+#   docker compose down -v               # stop and wipe the database volume
+#
+# Zone            VLAN  IPv4            IPv6 ULA           SL   Members
+# ZONE_OT          10   10.0.1.0/24     fd00:ec0:1::/64    3    rtu (10.0.1.10, hosts the 12 RTU nodes S1..F4),
+#                                                                gateway OT leg 10.0.1.254
+# ZONE_DMZ         20   10.0.2.0/24     fd00:ec0:2::/64    3    gateway 10.0.2.10 / fd00:ec0:2::10
+# ZONE_IT          30   10.0.3.0/24     fd00:ec0:3::/64    2    db 10.0.3.20 / fd00:ec0:3::20, noc-web 10.0.3.30,
+#                                                                gateway IT leg 10.0.3.10 (JDBC conduit only)
+#
+# Docker bridges are not a firewall: the conduit rules (only UDP 5001 OT->DMZ, UDP 5002 DMZ->OT,
+# TCP 5432 DMZ->IT, TCP 8443 IT->DMZ) are enforced by 3_network-cisco/cisco_ios_acls.cfg on the real
+# switch. Here the OT network is `internal` (no route to the internet) and only the gateway is
+# multi-homed, which reproduces the same reachability: the RTU can reach nothing but the gateway.
+#
+# Secrets: the demo AES keys and the lab DB password below are for the classroom only. Put real values
+# in a .env file next to this one (ECOGRID_DB_PASSWORD, ECOGRID_UPLINK_KEY_HEX, ECOGRID_DOWNLINK_KEY_HEX,
+# ECOGRID_API_TOKEN); never commit it.
+# =====================================================================================================
+name: ecogrid-sentinel
+
+networks:
+  ot:
+    name: ecogrid_zone_ot
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 10.0.1.0/24
+          gateway: 10.0.1.1
+        - subnet: fd00:ec0:1::/64
+          gateway: fd00:ec0:1::1
+  dmz:
+    name: ecogrid_zone_dmz
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 10.0.2.0/24
+          gateway: 10.0.2.1
+        - subnet: fd00:ec0:2::/64
+          gateway: fd00:ec0:2::1
+  it:
+    name: ecogrid_zone_it
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 10.0.3.0/24
+          gateway: 10.0.3.1
+        - subnet: fd00:ec0:3::/64
+          gateway: fd00:ec0:3::1
+
+volumes:
+  pgdata:
+  gateway-state:
+  rtu-state:
+
+services:
+  # ------------------------------------------------------------------ Course 5: PostgreSQL 16 SSOT
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ecogrid
+      POSTGRES_USER: ecogrid
+      POSTGRES_PASSWORD: ${ECOGRID_DB_PASSWORD:-ecogrid-lab-only}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # run once, in name order, on an empty volume
+      - ./5_database-sql-xml/01_schema_3nf.sql:/docker-entrypoint-initdb.d/01_schema_3nf.sql:ro
+      - ./5_database-sql-xml/02_procs_triggers.sql:/docker-entrypoint-initdb.d/02_procs_triggers.sql:ro
+      - ./5_database-sql-xml/03_seed_topology.sql:/docker-entrypoint-initdb.d/03_seed_topology.sql:ro
+      - ./5_database-sql-xml/04_acid_selftest.sql:/opt/ecogrid/04_acid_selftest.sql:ro
+    networks:
+      it:
+        ipv4_address: 10.0.3.20
+        ipv6_address: fd00:ec0:3::20
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ecogrid -d ecogrid && psql -U ecogrid -d ecogrid -tAc 'select count(*) from nodes' | grep -qx 12"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    # no published port: only the gateway (JDBC conduit) talks to the database.
+    # For pgAdmin from the host, uncomment:
+    # ports: ["127.0.0.1:5432:5432"]
+
+  # ------------------------------------------------------------------ Course 4: Java 17 DMZ gateway
+  gateway:
+    build:
+      context: .
+      dockerfile: 4_middleware-java/Dockerfile
+    image: ecogrid/gateway:2.0
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      RTU_HOST: 10.0.1.10
+      RTU_DOWNLINK_PORT: "5002"
+      GATEWAY_UDP_PORT: "5001"
+      HTTP_PORT: "8443"
+      DB_URL: jdbc:postgresql://10.0.3.20:5432/ecogrid
+      DB_USER: ecogrid
+      DB_PASSWORD: ${ECOGRID_DB_PASSWORD:-ecogrid-lab-only}
+      ECOGRID_STATE_DIR: /var/lib/ecogrid/gateway
+      ECOGRID_CORS_ORIGINS: ${ECOGRID_CORS_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
+      ECOGRID_API_TOKEN: ${ECOGRID_API_TOKEN:-}
+      ECOGRID_UPLINK_KEY_HEX: ${ECOGRID_UPLINK_KEY_HEX:-}
+      ECOGRID_DOWNLINK_KEY_HEX: ${ECOGRID_DOWNLINK_KEY_HEX:-}
+    volumes:
+      - gateway-state:/var/lib/ecogrid/gateway        # WAL + boot epoch survive restarts
+    networks:
+      ot:
+        ipv4_address: 10.0.1.254
+        ipv6_address: fd00:ec0:1::254
+      dmz:
+        ipv4_address: 10.0.2.10
+        ipv6_address: fd00:ec0:2::10
+      it:
+        ipv4_address: 10.0.3.10
+        ipv6_address: fd00:ec0:3::10
+    ports:
+      - "8443:8443"      # NOC REST + SSE (+ the NOC pages themselves)
+
+  # ------------------------------------------------------------------ Course 1: C++17 edge RTU daemon
+  rtu:
+    build:
+      context: .
+      dockerfile: 1_edge-cpp/Dockerfile
+    image: ecogrid/rtu:2.0
+    restart: unless-stopped
+    depends_on:
+      gateway:
+        condition: service_healthy
+    environment:
+      DMZ_GATEWAY_HOST: 10.0.1.254
+      DMZ_UDP_PORT: "5001"
+      DOWNLINK_UDP_PORT: "5002"
+      RTU_RATE_HZ: "4"
+      RF_NOISE_BER: "0.015"          # Chaos #2 default: 1.5 % BER after Hamming(7,4), before sendto()
+      RTU_STATE_DIR: /var/lib/ecogrid/rtu
+      ECOGRID_UPLINK_KEY_HEX: ${ECOGRID_UPLINK_KEY_HEX:-}
+      ECOGRID_DOWNLINK_KEY_HEX: ${ECOGRID_DOWNLINK_KEY_HEX:-}
+    volumes:
+      - rtu-state:/var/lib/ecogrid/rtu                # persisted boot epoch: no GCM IV reuse after reboot
+    networks:
+      ot:
+        ipv4_address: 10.0.1.10
+        ipv6_address: fd00:ec0:1::10
+
+  # ------------------------------------------------------------------ Course 6: NOC web (IT zone)
+  noc-web:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      - gateway
+    volumes:
+      - ./6_noc-web:/usr/share/nginx/html:ro
+    networks:
+      it:
+        ipv4_address: 10.0.3.30
+        ipv6_address: fd00:ec0:3::30
+    ports:
+      - "8080:80"

@@ -1,0 +1,654 @@
+// EcoGrid Sentinel v2.0 - Course 1: 12-node multithreaded Zone 1 RTU daemon.
+//
+//  * one thread per field node (S1-S4, B1-B4, F1-F4) sampling a shared microgrid physics model,
+//    quantising, Huffman/delta coding, AES-256-GCM sealing, CRC-32 + Hamming(7,4) FEC, injecting
+//    calibrated RF bit errors and sending 84-byte frames to the DMZ gateway (UDP 5001);
+//  * one downlink thread on UDP 5002 that authenticates key-2 command frames, enforces the
+//    Edge Safety Instrumented System (LOTO, 80 % DoD, thermal, role) and returns signed ACK frames;
+//  * a chaos engine driven by authenticated ADMIN commands: dust storm, BER, 10k msg/s flood
+//    (+ a compromised node emitting fuzzed values for the entropy detector).
+//
+// Usage: sector_sim [--gateway HOST] [--port 5001] [--listen 5002] [--rate-hz 4] [--ber 0.015]
+//                   [--duration SEC] [--state-dir DIR] [--sim-hour H] [--seed N] [--quiet] [--self-test]
+// Environment (overridden by flags): DMZ_GATEWAY_HOST, DMZ_UDP_PORT, DOWNLINK_UDP_PORT, RTU_RATE_HZ,
+//   RF_NOISE_BER, RTU_STATE_DIR, RTU_SIM_HOUR, ECOGRID_UPLINK_KEY_HEX, ECOGRID_DOWNLINK_KEY_HEX
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "crypto_huffman.hpp"
+#include "net_socket.hpp"
+#include "rtu_frame.hpp"
+#include "topology_generated.hpp"
+
+using namespace ecogrid;
+using Clock = std::chrono::steady_clock;
+namespace fs = std::filesystem;
+
+namespace {
+
+std::atomic<bool> g_stop{false};
+void on_signal(int) { g_stop = true; }
+
+double now_s(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
+
+void logf(const char* fmt, const std::string& msg) {
+    const std::time_t t = std::time(nullptr);
+    char ts[32];
+    std::strftime(ts, sizeof(ts), "%H:%M:%S", std::localtime(&t));
+    std::printf("[%s] [rtu] ", ts);
+    std::printf(fmt, msg.c_str());
+    std::printf("\n");
+    std::fflush(stdout);
+}
+
+struct Options {
+    std::string gateway = "127.0.0.1";
+    uint16_t port = 5001;
+    uint16_t listen = 5002;
+    double rate_hz = 4.0;
+    double ber = 0.0;
+    double duration = 0.0;
+    std::string state_dir = "rtu_state";
+    double sim_hour = -1.0;
+    uint64_t seed = 0;
+    bool quiet = false;
+    bool self_test = false;
+    Key256 uplink = demo_key(true);
+    Key256 downlink = demo_key(false);
+};
+
+const char* env(const char* name) {
+    const char* v = std::getenv(name);
+    return (v != nullptr && *v != '\0') ? v : nullptr;
+}
+
+Options parse_options(int argc, char** argv) {
+    Options o;
+    if (auto v = env("DMZ_GATEWAY_HOST")) o.gateway = v;
+    if (auto v = env("DMZ_UDP_PORT")) o.port = static_cast<uint16_t>(std::atoi(v));
+    if (auto v = env("DOWNLINK_UDP_PORT")) o.listen = static_cast<uint16_t>(std::atoi(v));
+    if (auto v = env("RTU_RATE_HZ")) o.rate_hz = std::atof(v);
+    if (auto v = env("RF_NOISE_BER")) o.ber = std::atof(v);
+    if (auto v = env("RTU_STATE_DIR")) o.state_dir = v;
+    if (auto v = env("RTU_SIM_HOUR")) o.sim_hour = std::atof(v);
+    if (auto v = env("ECOGRID_UPLINK_KEY_HEX")) { if (!parse_hex_key(v, o.uplink)) throw std::runtime_error("bad ECOGRID_UPLINK_KEY_HEX"); }
+    if (auto v = env("ECOGRID_DOWNLINK_KEY_HEX")) { if (!parse_hex_key(v, o.downlink)) throw std::runtime_error("bad ECOGRID_DOWNLINK_KEY_HEX"); }
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
+            return argv[++i];
+        };
+        if (a == "--gateway") o.gateway = next();
+        else if (a == "--port") o.port = static_cast<uint16_t>(std::stoi(next()));
+        else if (a == "--listen") o.listen = static_cast<uint16_t>(std::stoi(next()));
+        else if (a == "--rate-hz") o.rate_hz = std::stod(next());
+        else if (a == "--ber") o.ber = std::stod(next());
+        else if (a == "--duration") o.duration = std::stod(next());
+        else if (a == "--state-dir") o.state_dir = next();
+        else if (a == "--sim-hour") o.sim_hour = std::stod(next());
+        else if (a == "--seed") o.seed = std::stoull(next());
+        else if (a == "--quiet") o.quiet = true;
+        else if (a == "--self-test") o.self_test = true;
+        else if (a == "--help" || a == "-h") {
+            std::printf("sector_sim [--gateway HOST] [--port 5001] [--listen 5002] [--rate-hz 4] [--ber 0.015]\n"
+                        "           [--duration SEC] [--state-dir DIR] [--sim-hour H] [--seed N] [--quiet] [--self-test]\n");
+            std::exit(0);
+        } else throw std::runtime_error("unknown option " + a);
+    }
+    o.rate_hz = std::clamp(o.rate_hz, 0.2, 50.0);
+    o.ber = std::clamp(o.ber, 0.0, 0.05);
+    return o;
+}
+
+// Persisted boot counter: incremented on every start, written atomically (tmp + rename), so a power
+// cycle can never reuse (node, key, epoch, seq) => never reuses a GCM IV, never collides in the DB.
+uint16_t next_boot_epoch(const std::string& dir) {
+    fs::create_directories(dir);
+    const fs::path file = fs::path(dir) / "boot_epoch.dat";
+    unsigned long prev = 0;
+    {
+        std::ifstream in(file);
+        if (in) in >> prev;
+    }
+    const uint16_t epoch = static_cast<uint16_t>((prev % 65535) + 1);
+    const fs::path tmp = fs::path(dir) / "boot_epoch.tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        out << epoch << "\n";
+        out.flush();
+        if (!out) throw std::runtime_error("cannot write boot epoch");
+    }
+    fs::rename(tmp, file);
+    return epoch;
+}
+
+double sun_factor(double hour) {
+    if (hour < 6.0 || hour > 18.0) return 0.0;
+    return std::sin(3.14159265358979323846 * (hour - 6.0) / 12.0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared microgrid physics model (thread-safe)
+// ---------------------------------------------------------------------------------------------
+struct NodeRuntime {
+    bool locked = false;
+    bool maintenance = false;
+    uint8_t state = 0;          // 0 ACTIVE, 1 STANDBY, 2 MAINTENANCE, 3 FAULT
+    double target_soc = 0.0;    // operator floor above the SIS floor (battery)
+    double extra_load_kw = 0.0; // reservations
+    double power_kw = 0.0;      // + generation/charging, - discharging
+    double temp_drift = 0.0;
+    double last_temp_c = 30.0;
+    bool load_shed = false;
+};
+
+class Plant {
+public:
+    explicit Plant(double sim_hour) : sim_hour_(sim_hour), t0_(Clock::now()), last_(t0_) {
+        const double soc0[4] = {76.0, 74.5, 78.0, 75.5};
+        for (int i = 0; i < 12; ++i) {
+            rt_[i].locked = topology::kNodes[i].edge_interlock_locked;
+            rt_[i].maintenance = topology::kNodes[i].maintenance;
+            rt_[i].state = rt_[i].maintenance ? 2 : 0;
+        }
+        for (int i = 0; i < 4; ++i) soc_[i] = soc0[i];
+        advance();
+    }
+
+    std::atomic<bool> dust{false};
+    std::atomic<int> fuzz_node{-1};
+
+    double hour() const {
+        if (sim_hour_ >= 0.0) return std::fmod(sim_hour_ + now_s(t0_) / 3600.0, 24.0);
+        const std::time_t t = std::time(nullptr);
+        const std::tm* lt = std::localtime(&t);
+        return lt->tm_hour + lt->tm_min / 60.0 + lt->tm_sec / 3600.0;
+    }
+
+    void advance() {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto now = Clock::now();
+        const double dt = std::chrono::duration<double>(now - last_).count();
+        last_ = now;
+        const double h = hour();
+        const bool d = dust.load();
+        irradiance_ = 1000.0 * sun_factor(h) * (d ? 0.25 : 1.0);
+        double solar = 0.0, filt = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            const double vary = 0.97 + 0.02 * i;
+            rt_[i].power_kw = (rt_[i].state == 0) ? topology::kNodes[i].capacity * irradiance_ / 1000.0 * 0.85 * vary : 0.0;
+            solar += rt_[i].power_kw;
+        }
+        for (int i = 8; i < 12; ++i) {
+            const bool on = rt_[i].state == 0 && !rt_[i].locked;
+            rt_[i].power_kw = on ? std::min(topology::kNodes[i].capacity, (d ? 112.0 : 78.0) + rt_[i].extra_load_kw) : 0.0;
+            filt += rt_[i].power_kw;
+        }
+        const double base = (h >= 8.0 && h < 16.0) ? 240.0 : 170.0;
+        campus_load_kw_ = base * (d ? 1.3 : 1.0);
+        const double net = solar - campus_load_kw_ - filt;
+        int active = 0;
+        for (int b = 4; b < 8; ++b) if (rt_[b].state == 0 && !rt_[b].locked) ++active;
+        for (int b = 4; b < 8; ++b) {
+            NodeRuntime& r = rt_[b];
+            double p = (active > 0 && r.state == 0 && !r.locked) ? net / active : 0.0;
+            const double floor = std::max(topology::kNodes[b].min_soc_pct, r.target_soc);
+            r.load_shed = false;
+            if (p < 0.0 && soc_[b - 4] <= floor) { p = 0.0; r.load_shed = true; }   // Edge SIS: never below floor
+            if (p > 0.0 && soc_[b - 4] >= 100.0) p = 0.0;
+            r.power_kw = p;
+            soc_[b - 4] = std::clamp(soc_[b - 4] + p * dt / 3600.0 / topology::kNodes[b].capacity * 100.0, 0.0, 100.0);
+        }
+    }
+
+    Telemetry sample(int id, std::mt19937_64& rng) {
+        advance();
+        std::normal_distribution<double> n01(0.0, 1.0);
+        std::lock_guard<std::mutex> lk(mu_);
+        NodeRuntime& r = rt_[id];
+        r.temp_drift = std::clamp(r.temp_drift + 0.02 * n01(rng), -1.5, 1.5);
+        Telemetry t;
+        const auto& spec = topology::kNodes[id];
+        if (spec.sector == topology::Sector::SOLAR_BANK) {
+            const double g = irradiance_ * (1.0 + 0.004 * n01(rng));
+            t.voltage_v = (r.state == 0 ? 612.0 : 0.0) + 0.3 * n01(rng);
+            t.current_a = r.state == 0 ? r.power_kw * 1000.0 / std::max(1.0, t.voltage_v) : 0.0;
+            t.temp_c = 34.0 + 0.022 * g + r.temp_drift + 0.12 * n01(rng);
+            t.irradiance_wm2 = std::max(0.0, g);
+        } else if (spec.sector == topology::Sector::BATTERY_VAULT) {
+            const double soc = soc_[id - 4];
+            t.voltage_v = 716.0 + 0.9 * soc + 0.25 * n01(rng);
+            t.current_a = r.power_kw * 1000.0 / t.voltage_v;
+            t.temp_c = 29.0 + std::fabs(r.power_kw) * 0.03 + r.temp_drift + 0.12 * n01(rng);
+            t.soc_pct = soc;
+        } else {
+            t.voltage_v = 400.0 + 0.3 * n01(rng);
+            t.current_a = r.power_kw * 1000.0 / (std::sqrt(3.0) * t.voltage_v);
+            t.temp_c = 31.0 + r.power_kw * 0.05 + r.temp_drift + 0.12 * n01(rng);
+            t.pm25_ugm3 = (dust.load() ? 218.0 : 24.0) + 0.4 * n01(rng);
+            t.tds_ppm = 152.0 + 0.5 * n01(rng);
+        }
+        if (fuzz_node.load() == id) {   // compromised sensor: values no physical process produces
+            std::uniform_real_distribution<double> wild(-40.0, 120.0);
+            t.temp_c = wild(rng);
+            t.current_a = wild(rng) * 5.0;
+        }
+        r.last_temp_c = t.temp_c;
+        return t;
+    }
+
+    bool is_critical(int id, const Telemetry& t) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto& s = topology::kNodes[id];
+        if (t.temp_c >= s.max_temp_c) return true;
+        if (s.sector == topology::Sector::BATTERY_VAULT && (t.soc_pct <= s.min_soc_pct || rt_[id].load_shed)) return true;
+        if (s.sector == topology::Sector::FILTRATION_BAY && (t.pm25_ugm3 > s.max_pm25_ugm3 || t.tds_ppm > s.max_tds_ppm)) return true;
+        return false;
+    }
+
+    SisVerdict evaluate(const DownlinkCommand& cmd) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cmd.target_node > MAX_NODE_ID) return evaluate_edge_sis(cmd, false, false, 25.0);
+        const NodeRuntime& r = rt_[cmd.target_node];
+        return evaluate_edge_sis(cmd, r.locked, r.maintenance, r.last_temp_c);
+    }
+
+    void apply(const DownlinkCommand& cmd) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cmd.target_node > MAX_NODE_ID) return;
+        NodeRuntime& r = rt_[cmd.target_node];
+        if (cmd.opcode == OP_SET_STATE) {
+            r.state = static_cast<uint8_t>(std::min<uint16_t>(cmd.arg_x10, 3));
+            r.maintenance = r.state == 2;
+            r.locked = r.maintenance;   // entering MAINTENANCE applies LOTO; leaving it needs a physical key
+        } else if (cmd.opcode == OP_SET_TARGET_SOC) {
+            r.target_soc = cmd.arg_x10 / 10.0;
+        } else if (cmd.opcode == OP_ALLOCATE_LOAD) {
+            r.extra_load_kw = std::min(cmd.arg_x10 / 10.0, topology::kNodes[cmd.target_node].capacity);
+        }
+    }
+
+    double soc(int b) { std::lock_guard<std::mutex> lk(mu_); return soc_[b]; }
+    double campus_load() { std::lock_guard<std::mutex> lk(mu_); return campus_load_kw_; }
+    double solar_total() {
+        std::lock_guard<std::mutex> lk(mu_);
+        double s = 0.0;
+        for (int i = 0; i < 4; ++i) s += rt_[i].power_kw;
+        return s;
+    }
+
+private:
+    double sim_hour_;
+    Clock::time_point t0_, last_;
+    std::mutex mu_;
+    std::array<NodeRuntime, 12> rt_{};
+    double soc_[4] = {};
+    double irradiance_ = 0.0;
+    double campus_load_kw_ = 0.0;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Downlink anti-replay (64-slot bitmap per gateway boot epoch)
+// ---------------------------------------------------------------------------------------------
+class ReplayWindow {
+public:
+    bool accept(uint16_t epoch, uint32_t seq) {
+        if (has_ && epoch < epoch_) return false;
+        if (!has_ || epoch > epoch_) { has_ = true; epoch_ = epoch; highest_ = seq; bitmap_ = 1; return true; }
+        if (seq > highest_) {
+            const uint32_t shift = seq - highest_;
+            bitmap_ = shift >= 64 ? 1ull : ((bitmap_ << shift) | 1ull);
+            highest_ = seq;
+            return true;
+        }
+        const uint32_t diff = highest_ - seq;
+        if (diff >= 64) return false;
+        const uint64_t mask = 1ull << diff;
+        if (bitmap_ & mask) return false;
+        bitmap_ |= mask;
+        return true;
+    }
+private:
+    bool has_ = false;
+    uint16_t epoch_ = 0;
+    uint32_t highest_ = 0;
+    uint64_t bitmap_ = 0;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Daemon
+// ---------------------------------------------------------------------------------------------
+struct Stats {
+    std::atomic<uint64_t> sent{0}, compressed{0}, critical{0}, bits_flipped{0}, payload_bytes{0};
+    std::atomic<uint64_t> dl_rx{0}, dl_rejected{0}, dl_replay{0}, acks{0}, sis_rejects{0}, flood_sent{0};
+};
+
+class Daemon {
+public:
+    Daemon(const Options& o, uint16_t epoch)
+        : opt_(o), epoch_(epoch), plant_(o.sim_hour), gw_(net::resolve(o.gateway, o.port)) {
+        ber_bits_.store(static_cast<uint64_t>(std::llround(o.ber * 1e6)));
+        for (auto& s : seq_) s.store(0);
+    }
+
+    void run() {
+        logf("%s", "EcoGrid Sentinel v2.0 RTU daemon: 12 nodes -> " + gw_.to_string() + ", downlink UDP " +
+             std::to_string(opt_.listen) + ", boot_epoch " + std::to_string(epoch_) + ", " +
+             std::to_string(opt_.rate_hz) + " Hz/node, BER " + std::to_string(ber()));
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 12; ++i) threads.emplace_back([this, i] { node_loop(i); });
+        threads.emplace_back([this] { downlink_loop(); });
+        threads.emplace_back([this] { flood_loop(); });
+        const auto start = Clock::now();
+        auto last_report = start;
+        while (!g_stop) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            if (opt_.duration > 0 && now_s(start) >= opt_.duration) g_stop = true;
+            if (!opt_.quiet && std::chrono::duration<double>(Clock::now() - last_report).count() >= 5.0) {
+                last_report = Clock::now();
+                report();
+            }
+        }
+        for (auto& t : threads) t.join();
+        report();
+        logf("%s", "stopped cleanly");
+    }
+
+private:
+    const Options opt_;
+    const uint16_t epoch_;
+    Plant plant_;
+    net::Endpoint gw_;
+    Stats st_;
+    HuffmanCodec codec_;
+    std::array<std::atomic<uint32_t>, 12> seq_;
+    std::atomic<uint64_t> ber_bits_{0};
+    std::atomic<int64_t> flood_until_ms_{0};
+    std::mutex capture_mu_;
+    std::vector<Wire84> capture_;   // recent clean frames, replayed by the flood generator
+
+    double ber() const { return ber_bits_.load() / 1e6; }
+
+    static int64_t mono_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+    }
+
+    uint64_t seed_for(int salt) const {
+        if (opt_.seed != 0) return opt_.seed * 1000003ull + static_cast<uint64_t>(salt);
+        return std::random_device{}() ^ (static_cast<uint64_t>(salt) << 32) ^ static_cast<uint64_t>(mono_ms());
+    }
+
+    void send_frame(net::UdpSocket& sock, uint8_t node, uint32_t seq, const uint8_t* payload, uint8_t len,
+                    uint8_t flags, std::mt19937_64& rng, bool capture) {
+        const RtuFrame48 frame = seal_frame(opt_.uplink.data(), node, KEY_ID_UPLINK, epoch_, seq,
+                                            static_cast<uint32_t>(std::time(nullptr)), payload, len, flags);
+        Wire84 wire = fec_encode_48_to_84(frame);
+        if (capture) {
+            std::lock_guard<std::mutex> lk(capture_mu_);
+            if (capture_.size() >= 256) capture_.erase(capture_.begin());
+            capture_.push_back(wire);
+        }
+        st_.bits_flipped += inject_rf_channel_noise(wire, ber(), rng);   // AFTER FEC, BEFORE sendto()
+        if (sock.send_to(gw_, wire.data(), wire.size())) ++st_.sent;
+    }
+
+    void node_loop(int id) {
+        std::mt19937_64 rng(seed_for(id));
+        net::UdpSocket sock(gw_.family);
+        const auto period = std::chrono::duration<double>(1.0 / opt_.rate_hz);
+        // stagger the 12 nodes inside one period so the gateway sees a smooth stream
+        auto next = Clock::now() + std::chrono::duration_cast<Clock::duration>(period * (id / 12.0));
+        Fields ref{};
+        uint32_t ref_seq = 0;
+        bool have_ref = false;
+        const auto sector = topology::kNodes[id].sector;
+        while (!g_stop) {
+            std::this_thread::sleep_until(next);
+            next += std::chrono::duration_cast<Clock::duration>(period);
+            const Telemetry t = plant_.sample(id, rng);
+            const Fields fields = quantize(sector, t);
+            const uint32_t seq = seq_[id].fetch_add(1);
+            const bool ref_ok = have_ref && ref_seq == seq - (seq % KEYFRAME_INTERVAL);
+            const Payload p = choose_payload(codec_, fields, seq, ref_ok ? &ref : nullptr);
+            if (seq % KEYFRAME_INTERVAL == 0) { ref = fields; ref_seq = seq; have_ref = true; }
+            uint8_t flags = p.compressed ? FLAG_COMPRESSED : 0;
+            if (plant_.is_critical(id, t)) { flags |= FLAG_CRITICAL; ++st_.critical; }
+            if (p.compressed) ++st_.compressed;
+            st_.payload_bytes += p.len;
+            send_frame(sock, static_cast<uint8_t>(id), seq, p.bytes.data(), p.len, flags, rng, true);
+        }
+    }
+
+    void downlink_loop() {
+        net::UdpSocket sock(AF_INET);
+        try {
+            sock.bind_any(opt_.listen, AF_INET);
+        } catch (const std::exception& e) {
+            logf("%s", std::string("downlink disabled: ") + e.what());
+            return;
+        }
+        sock.set_recv_timeout_ms(200);
+        std::mt19937_64 rng(seed_for(99));
+        ReplayWindow window;
+        const KeyRing keys{nullptr, opt_.downlink.data()};   // downlink accepts key 2 ONLY
+        uint8_t buf[512];
+        while (!g_stop) {
+            net::Endpoint from;
+            const int n = sock.recv_from(buf, sizeof(buf), from);
+            if (n <= 0) continue;
+            ++st_.dl_rx;
+            if (n != static_cast<int>(WIRE_BYTES)) { ++st_.dl_rejected; continue; }
+            const OpenedFrame f = open_wire(keys, buf);
+            if (f.status != OpenStatus::OK || !(f.flags & FLAG_CMD_FRAME) || f.key_id != KEY_ID_DOWNLINK ||
+                f.payload_len != DownlinkCommand::WIRE_LEN) {
+                ++st_.dl_rejected;
+                logf("%s", std::string("downlink frame rejected: ") + open_status_name(f.status));
+                continue;
+            }
+            if (!window.accept(f.boot_epoch, f.seq)) {
+                ++st_.dl_replay;
+                logf("%s", "downlink replay rejected (seq " + std::to_string(f.seq) + ")");
+                continue;
+            }
+            const DownlinkCommand cmd = DownlinkCommand::parse(f.payload.data());
+            const SisVerdict v = plant_.evaluate(cmd);
+            if (v == SisVerdict::APPROVED) apply_command(cmd);
+            else ++st_.sis_rejects;
+            logf("%s", "CMD op=0x" + hex8(cmd.opcode) + " target=" + target_name(cmd.target_node) + " arg=" +
+                       std::to_string(cmd.arg_x10) + " role=" + std::to_string(cmd.operator_role) + " -> Edge SIS " +
+                       sis_verdict_name(v));
+            // signed ACK on the uplink conduit (gateway correlates on the command's seq_nonce)
+            const uint8_t node = cmd.target_node <= MAX_NODE_ID ? cmd.target_node : 0;
+            uint8_t ack[8] = {ACK_MARKER, cmd.opcode, cmd.target_node, static_cast<uint8_t>(v), 0, 0, 0, 0};
+            store_be32(ack + 4, f.seq);
+            const uint8_t flags = static_cast<uint8_t>(FLAG_CMD_FRAME | (v != SisVerdict::APPROVED ? FLAG_INTERLOCK_VIOLATION : 0));
+            net::UdpSocket ack_sock(gw_.family);
+            send_frame(ack_sock, node, seq_[node].fetch_add(1), ack, sizeof(ack), flags, rng, false);
+            ++st_.acks;
+        }
+    }
+
+    void apply_command(const DownlinkCommand& cmd) {
+        switch (cmd.opcode) {
+            case OP_CHAOS_DUST:
+                plant_.dust = cmd.arg_x10 != 0;
+                logf("%s", plant_.dust ? "CHAOS #1 dust storm ON" : "CHAOS #1 dust storm OFF");
+                break;
+            case OP_CHAOS_BER:
+                ber_bits_.store(static_cast<uint64_t>(std::min<uint16_t>(cmd.arg_x10, 500)) * 100ull);   // 1e-4 -> 1e-6 units
+                logf("%s", "CHAOS #2 RF channel BER = " + std::to_string(ber()));
+                break;
+            case OP_CHAOS_FLOOD:
+                flood_until_ms_.store(cmd.arg_x10 == 0 ? 0 : mono_ms() + static_cast<int64_t>(cmd.arg_x10) * 1000);
+                plant_.fuzz_node = cmd.arg_x10 == 0 ? -1 : 2;   // S3 also starts emitting fuzzed values
+                logf("%s", cmd.arg_x10 ? "CHAOS #3 10k msg/s flood ON (" + std::to_string(cmd.arg_x10) + " s), S3 fuzzing"
+                                       : std::string("CHAOS #3 flood OFF"));
+                break;
+            default:
+                plant_.apply(cmd);
+        }
+    }
+
+    void flood_loop() {
+        std::mt19937_64 rng(seed_for(1234));
+        std::unique_ptr<net::UdpSocket> rogue;
+        while (!g_stop) {
+            const int64_t until = flood_until_ms_.load();
+            if (until == 0 || mono_ms() >= until) {
+                if (until != 0 && mono_ms() >= until) {
+                    flood_until_ms_.store(0);
+                    plant_.fuzz_node = -1;
+                    logf("%s", "CHAOS #3 flood finished");
+                }
+                rogue.reset();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
+            if (!rogue) rogue = std::make_unique<net::UdpSocket>(gw_.family);
+            std::vector<Wire84> pool;
+            {
+                std::lock_guard<std::mutex> lk(capture_mu_);
+                pool = capture_;
+            }
+            const auto burst_start = Clock::now();
+            for (int i = 0; i < 100; ++i) {          // 100 frames per 10 ms = 10,000 msg/s
+                Wire84 w{};
+                if (!pool.empty() && (rng() % 10) < 7) {
+                    w = pool[rng() % pool.size()];   // replayed authentic frame
+                } else {
+                    for (auto& b : w) b = static_cast<uint8_t>(rng());   // junk
+                }
+                if (rogue->send_to(gw_, w.data(), w.size())) ++st_.flood_sent;
+            }
+            std::this_thread::sleep_until(burst_start + std::chrono::milliseconds(10));
+        }
+    }
+
+    static std::string hex8(uint8_t v) {
+        char b[3];
+        std::snprintf(b, sizeof(b), "%02X", v);
+        return b;
+    }
+    static std::string target_name(uint8_t t) {
+        return t <= MAX_NODE_ID ? std::string(topology::kNodes[t].code) : std::string("DAEMON");
+    }
+
+    void report() {
+        const uint64_t sent = st_.sent.load();
+        char line[512];
+        std::snprintf(line, sizeof(line),
+                      "sent=%llu compressed=%.1f%% avg_payload=%.2fB critical=%llu flipped_bits=%llu | downlink rx=%llu rej=%llu "
+                      "replay=%llu acks=%llu sis_rejects=%llu | flood_sent=%llu | solar=%.0fkW load=%.0fkW soc=[%.1f %.1f %.1f %.1f] dust=%d ber=%.4f",
+                      (unsigned long long)sent, sent ? 100.0 * st_.compressed.load() / sent : 0.0,
+                      sent ? double(st_.payload_bytes.load()) / sent : 0.0, (unsigned long long)st_.critical.load(),
+                      (unsigned long long)st_.bits_flipped.load(), (unsigned long long)st_.dl_rx.load(),
+                      (unsigned long long)st_.dl_rejected.load(), (unsigned long long)st_.dl_replay.load(),
+                      (unsigned long long)st_.acks.load(), (unsigned long long)st_.sis_rejects.load(),
+                      (unsigned long long)st_.flood_sent.load(), plant_.solar_total(), plant_.campus_load(),
+                      plant_.soc(0), plant_.soc(1), plant_.soc(2), plant_.soc(3), plant_.dust.load() ? 1 : 0, ber());
+        logf("%s", line);
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+// --self-test: codec + Edge SIS checks that need no network
+// ---------------------------------------------------------------------------------------------
+int self_test() {
+    int failures = 0;
+    auto check = [&](bool ok, const std::string& what) {
+        std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
+        if (!ok) ++failures;
+    };
+    std::printf("sector_sim --self-test\n");
+
+    // Edge SIS
+    const DownlinkCommand f2{OP_SET_STATE, 9, 0, ROLE_ADMIN};
+    check(evaluate_edge_sis(f2, 30.0) == SisVerdict::REJECT_MAINTENANCE_LOTO, "SIS rejects any actuation of F2 (LOTO)");
+    const DownlinkCommand low{OP_SET_TARGET_SOC, 4, 150, ROLE_OPERATOR};
+    check(evaluate_edge_sis(low, 30.0) == SisVerdict::REJECT_BATTERY_DOD_LIMIT, "SIS rejects B1 target SoC 15.0 % (< 20 % floor)");
+    const DownlinkCommand ok{OP_SET_TARGET_SOC, 4, 250, ROLE_OPERATOR};
+    check(evaluate_edge_sis(ok, 30.0) == SisVerdict::APPROVED, "SIS approves B1 target SoC 25.0 %");
+    check(evaluate_edge_sis(ok, 50.0) == SisVerdict::REJECT_THERMAL_OVERLOAD, "SIS rejects battery command at 50 degC");
+    const DownlinkCommand viewer{OP_ALLOCATE_LOAD, 8, 100, ROLE_VIEWER};
+    check(evaluate_edge_sis(viewer, 30.0) == SisVerdict::REJECT_UNAUTHORIZED_ROLE, "SIS rejects VIEWER actuation");
+    const DownlinkCommand chaos{OP_CHAOS_DUST, TARGET_DAEMON, 1, ROLE_OPERATOR};
+    check(evaluate_edge_sis(chaos, 30.0) == SisVerdict::REJECT_UNAUTHORIZED_ROLE, "chaos controls require ADMIN");
+
+    // Codec round trips under noise
+    const Key256 up = demo_key(true);
+    const KeyRing keys{up.data(), nullptr};
+    HuffmanCodec codec;
+    std::mt19937_64 rng(42);
+    int repaired_frames = 0, ok_frames = 0;
+    for (uint32_t seq = 0; seq < 400; ++seq) {
+        const Fields ref{6120, 1600, 560, 840, 0};
+        Fields f = ref;
+        for (auto& v : f) v = static_cast<int16_t>(v + static_cast<int>(rng() % 9) - 4);
+        const Payload p = choose_payload(codec, f, seq, &ref);
+        const RtuFrame48 fr = seal_frame(up.data(), static_cast<uint8_t>(seq % 12), 1, 9, seq, 1797379200u + seq,
+                                         p.bytes.data(), p.len, p.compressed ? FLAG_COMPRESSED : 0);
+        Wire84 w = fec_encode_48_to_84(fr);
+        flip_wire_bit(w, (seq % 96) * 7 + seq % 7);   // exactly one error in one codeword
+        const OpenedFrame o = open_wire(keys, w.data());
+        if (o.status == OpenStatus::OK && o.corrected_bits == 1) ++repaired_frames;
+        Fields back{};
+        if (o.status == OpenStatus::OK) {
+            if (o.flags & FLAG_COMPRESSED) {
+                const auto d = codec.decode(o.payload.data(), o.payload_len);
+                if (d) for (int i = 0; i < NUM_FIELDS; ++i) back[i] = wrap16(ref[i] + (*d)[i]);
+            } else {
+                back = fields_from_raw(o.payload.data());
+            }
+        }
+        if (back == f) ++ok_frames;
+    }
+    check(repaired_frames == 400, "400 frames with one bit error each are repaired by Hamming(7,4)");
+    check(ok_frames == 400, "400 frames round-trip quantise -> Huffman -> GCM -> FEC -> decode");
+
+    uint32_t persisted = 0;
+    try {
+        const std::string dir = (fs::temp_directory_path() / "ecogrid_epoch_selftest").string();
+        fs::remove_all(dir);
+        const uint16_t a = next_boot_epoch(dir), b = next_boot_epoch(dir);
+        persisted = (a == 1 && b == 2) ? 1 : 0;
+        fs::remove_all(dir);
+    } catch (...) {}
+    check(persisted == 1, "boot_epoch persists and increments across restarts");
+
+    std::printf("%s (%d failure%s)\n", failures == 0 ? "SELF-TEST PASS" : "SELF-TEST FAIL", failures, failures == 1 ? "" : "s");
+    return failures == 0 ? 0 : 1;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        const Options opt = parse_options(argc, argv);
+        if (opt.self_test) return self_test();
+        std::signal(SIGINT, on_signal);
+        std::signal(SIGTERM, on_signal);
+        net::NetRuntime runtime;
+        const uint16_t epoch = next_boot_epoch(opt.state_dir);
+        Daemon daemon(opt, epoch);
+        daemon.run();
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "sector_sim: fatal: %s\n", e.what());
+        return 2;
+    }
+}

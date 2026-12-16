@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  EcoGrid Sentinel v2.0 - DMZ Gateway (Course 4: OOP with Java, Java 17).
+  Zero-bloat build: the only runtime dependency is the PostgreSQL JDBC driver. HTTP/SSE uses the JDK's
+  built-in com.sun.net.httpserver, JSON is a 270-line in-house codec, crypto is the JCE (AES/GCM/NoPadding).
+
+    mvn -q package                               -> target/ecogrid-gateway.jar + target/lib/postgresql-*.jar
+    java -jar target/ecogrid-gateway.jar with the self-test flag (see README)
+    mvn -q verify                                -> package + the offline self-test (fails the build on any failed check)
+
+  Without Maven (what run_local_demo.ps1 does):
+    javac -release 17 -cp postgresql-42.7.15.jar -d build/classes @sources.txt
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>iq.edu.uobabylon.ecogrid</groupId>
+  <artifactId>ecogrid-gateway</artifactId>
+  <version>2.0.0</version>
+  <packaging>jar</packaging>
+  <name>EcoGrid Sentinel DMZ Gateway</name>
+  <description>UDP ingest (Hamming/CRC/AES-GCM/Huffman), anomaly detection, circuit breaker + WAL, PostgreSQL 16, NOC REST/SSE</description>
+
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <postgresql.version>42.7.15</postgresql.version>
+    <main.class>com.ecogrid.GatewayMain</main.class>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>org.postgresql</groupId>
+      <artifactId>postgresql</artifactId>
+      <version>${postgresql.version}</version>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <finalName>ecogrid-gateway</finalName>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.13.0</version>
+        <configuration>
+          <release>17</release>
+          <compilerArgs>
+            <arg>-Xlint:all</arg>
+            <arg>-Xlint:-serial</arg>
+            <arg>-Xlint:-options</arg>
+          </compilerArgs>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <version>3.8.1</version>
+        <executions>
+          <execution>
+            <id>copy-runtime-deps</id>
+            <phase>package</phase>
+            <goals><goal>copy-dependencies</goal></goals>
+            <configuration>
+              <outputDirectory>${project.build.directory}/lib</outputDirectory>
+              <includeScope>runtime</includeScope>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <version>3.4.2</version>
+        <configuration>
+          <archive>
+            <manifest>
+              <mainClass>${main.class}</mainClass>
+              <addClasspath>true</addClasspath>
+              <classpathPrefix>lib/</classpathPrefix>
+            </manifest>
+          </archive>
+        </configuration>
+      </plugin>
+      <plugin>
+        <!-- mvn verify runs the offline self-test against ../shared/test_vectors.json -->
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <version>3.5.0</version>
+        <executions>
+          <execution>
+            <id>gateway-self-test</id>
+            <phase>verify</phase>
+            <goals><goal>exec</goal></goals>
+            <configuration>
+              <executable>java</executable>
+              <workingDirectory>${project.basedir}/..</workingDirectory>
+              <arguments>
+                <argument>-jar</argument>
+                <argument>${project.build.directory}/ecogrid-gateway.jar</argument>
+                <argument>--self-test</argument>
+              </arguments>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>

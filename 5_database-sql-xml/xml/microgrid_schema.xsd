@@ -1,0 +1,203 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  EcoGrid Sentinel v2.0 - Single Source of Truth (SSOT) schema.
+  Strict XSD 1.0: typed enumerations, IPv4/IPv6/CIDR patterns, bounded node ids,
+  and identity constraints (xs:unique / xs:key / xs:keyref) so a duplicated node,
+  address or dangling zone reference fails validation before any code is generated.
+  Consumers: tools/sync_topology.py (Python), GatewayMain (javax.xml.validation),
+  run_local_demo.ps1 (.NET System.Xml.Schema).
+-->
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           targetNamespace="urn:ecogrid:sentinel:v2"
+           xmlns:eg="urn:ecogrid:sentinel:v2"
+           elementFormDefault="qualified">
+
+  <xs:simpleType name="NodeCodeType">
+    <xs:restriction base="xs:string">
+      <xs:pattern value="(S|B|F)[1-4]"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="NodeNumericIdType">
+    <xs:restriction base="xs:nonNegativeInteger">
+      <xs:maxInclusive value="11"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="SectorType">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="SOLAR_BANK"/>
+      <xs:enumeration value="BATTERY_VAULT"/>
+      <xs:enumeration value="FILTRATION_BAY"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="OperationalStateType">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="ACTIVE"/>
+      <xs:enumeration value="MAINTENANCE"/>
+      <xs:enumeration value="FAULT"/>
+      <xs:enumeration value="STANDBY"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="ZoneRoleType">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="OT_FIELD"/>
+      <xs:enumeration value="DMZ_GATEWAY"/>
+      <xs:enumeration value="IT_ENTERPRISE"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="SecurityLevelType">
+    <xs:restriction base="xs:string">
+      <xs:pattern value="SL-[1-4]"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="Ipv4AddressType">
+    <xs:restriction base="xs:string">
+      <xs:pattern value="((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="Ipv4CidrType">
+    <xs:restriction base="xs:string">
+      <xs:pattern value="((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])/([0-9]|[12][0-9]|3[0-2])"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <!-- Unique-local (fd00::/8) addresses only: the OT/DMZ/IT plan never uses global IPv6. -->
+  <xs:simpleType name="Ipv6UlaAddressType">
+    <xs:restriction base="xs:string">
+      <xs:pattern value="fd[0-9a-f]{2}(:[0-9a-f]{0,4}){1,7}"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="Ipv6UlaCidrType">
+    <xs:restriction base="xs:string">
+      <xs:pattern value="fd[0-9a-f]{2}(:[0-9a-f]{0,4}){1,7}/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="PercentType">
+    <xs:restriction base="xs:decimal">
+      <xs:minInclusive value="0"/>
+      <xs:maxInclusive value="100"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="PositiveDecimalType">
+    <xs:restriction base="xs:decimal">
+      <xs:minExclusive value="0"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:simpleType name="CapacityUnitType">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="kWp"/>
+      <xs:enumeration value="kWh"/>
+      <xs:enumeration value="kW_load"/>
+    </xs:restriction>
+  </xs:simpleType>
+
+  <xs:element name="EcoGridTopology">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="Metadata">
+          <xs:complexType>
+            <xs:sequence>
+              <xs:element name="SystemName" type="xs:string"/>
+              <xs:element name="ProtocolVersion" type="xs:string"/>
+              <xs:element name="CodecVersion" type="xs:string"/>
+              <xs:element name="TotalSolarKwp" type="eg:PositiveDecimalType"/>
+              <xs:element name="TotalBatteryKwh" type="eg:PositiveDecimalType"/>
+              <xs:element name="MaxBatteryDoDPercent" type="eg:PercentType"/>
+              <xs:element name="MinBatterySoCPercent" type="eg:PercentType"/>
+              <xs:element name="AmbientMaxTempC" type="xs:decimal"/>
+            </xs:sequence>
+          </xs:complexType>
+        </xs:element>
+
+        <xs:element name="NetworkZones">
+          <xs:complexType>
+            <xs:sequence>
+              <xs:element name="Zone" minOccurs="3" maxOccurs="3">
+                <xs:complexType>
+                  <xs:attribute name="id" type="xs:ID" use="required"/>
+                  <xs:attribute name="role" type="eg:ZoneRoleType" use="required"/>
+                  <xs:attribute name="vlan" type="xs:positiveInteger" use="required"/>
+                  <xs:attribute name="ipv4Cidr" type="eg:Ipv4CidrType" use="required"/>
+                  <xs:attribute name="ipv6Cidr" type="eg:Ipv6UlaCidrType" use="required"/>
+                  <xs:attribute name="iec62443Level" type="eg:SecurityLevelType" use="required"/>
+                </xs:complexType>
+              </xs:element>
+            </xs:sequence>
+          </xs:complexType>
+        </xs:element>
+
+        <xs:element name="Nodes">
+          <xs:complexType>
+            <xs:sequence>
+              <xs:element name="Node" minOccurs="12" maxOccurs="12">
+                <xs:complexType>
+                  <xs:sequence>
+                    <xs:element name="DisplayName" type="xs:string"/>
+                    <xs:element name="CapacityValue" type="eg:PositiveDecimalType"/>
+                    <xs:element name="CapacityUnit" type="eg:CapacityUnitType"/>
+                    <xs:element name="SafetyLimits">
+                      <xs:complexType>
+                        <xs:attribute name="maxTempC" type="xs:decimal" use="required"/>
+                        <xs:attribute name="minSoCPercent" type="eg:PercentType" use="optional"/>
+                        <xs:attribute name="maxDoDPercent" type="eg:PercentType" use="optional"/>
+                        <xs:attribute name="maxPm25UgM3" type="eg:PositiveDecimalType" use="optional"/>
+                        <xs:attribute name="maxTdsPpm" type="eg:PositiveDecimalType" use="optional"/>
+                        <xs:attribute name="edgeInterlockLocked" type="xs:boolean" use="required"/>
+                      </xs:complexType>
+                    </xs:element>
+                  </xs:sequence>
+                  <xs:attribute name="numericId" type="eg:NodeNumericIdType" use="required"/>
+                  <xs:attribute name="code" type="eg:NodeCodeType" use="required"/>
+                  <xs:attribute name="sector" type="eg:SectorType" use="required"/>
+                  <xs:attribute name="state" type="eg:OperationalStateType" use="required"/>
+                  <xs:attribute name="zoneRef" type="xs:IDREF" use="required"/>
+                  <xs:attribute name="ipAddress" type="eg:Ipv4AddressType" use="required"/>
+                  <xs:attribute name="ipv6Address" type="eg:Ipv6UlaAddressType" use="required"/>
+                </xs:complexType>
+              </xs:element>
+            </xs:sequence>
+          </xs:complexType>
+        </xs:element>
+      </xs:sequence>
+    </xs:complexType>
+
+    <xs:key name="ZoneKey">
+      <xs:selector xpath="eg:NetworkZones/eg:Zone"/>
+      <xs:field xpath="@id"/>
+    </xs:key>
+    <xs:unique name="UniqueZoneVlan">
+      <xs:selector xpath="eg:NetworkZones/eg:Zone"/>
+      <xs:field xpath="@vlan"/>
+    </xs:unique>
+    <xs:keyref name="NodeZoneRef" refer="eg:ZoneKey">
+      <xs:selector xpath="eg:Nodes/eg:Node"/>
+      <xs:field xpath="@zoneRef"/>
+    </xs:keyref>
+    <xs:unique name="UniqueNodeNumericId">
+      <xs:selector xpath="eg:Nodes/eg:Node"/>
+      <xs:field xpath="@numericId"/>
+    </xs:unique>
+    <xs:unique name="UniqueNodeCode">
+      <xs:selector xpath="eg:Nodes/eg:Node"/>
+      <xs:field xpath="@code"/>
+    </xs:unique>
+    <xs:unique name="UniqueNodeIpv4">
+      <xs:selector xpath="eg:Nodes/eg:Node"/>
+      <xs:field xpath="@ipAddress"/>
+    </xs:unique>
+    <xs:unique name="UniqueNodeIpv6">
+      <xs:selector xpath="eg:Nodes/eg:Node"/>
+      <xs:field xpath="@ipv6Address"/>
+    </xs:unique>
+  </xs:element>
+</xs:schema>

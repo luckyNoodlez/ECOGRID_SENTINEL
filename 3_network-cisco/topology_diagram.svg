@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 700" width="1120" height="700" role="img" aria-labelledby="t d" font-family="Segoe UI, Roboto, Helvetica, Arial, sans-serif">
+  <title id="t">EcoGrid Sentinel v2.0 IEC 62443 zones and conduits</title>
+  <desc id="d">Three security zones joined by one Cisco zone-based firewall. ZONE_OT (VLAN 10, SL-3) holds the twelve field RTUs. ZONE_DMZ (VLAN 20, SL-3) holds the Java gateway. ZONE_IT (VLAN 30, SL-2) holds PostgreSQL and the NOC web console. Conduit C1 carries UDP 5001 uplink from OT to DMZ, C2 carries UDP 5002 downlink from DMZ to OT, C3 carries TCP 5432 from DMZ to IT and C4 carries TCP 8443 from IT to DMZ. There is no conduit between OT and IT.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#16212b"/>
+    </marker>
+    <style>
+      .zone-title { font-size: 20px; font-weight: 700; fill: #16212b; }
+      .zone-sub { font-size: 13px; fill: #374151; }
+      .node { font-size: 12.5px; fill: #16212b; }
+      .node-b { font-size: 12.5px; font-weight: 700; fill: #16212b; }
+      .conduit { font-size: 13px; font-weight: 700; fill: #16212b; }
+      .small { font-size: 12px; fill: #374151; }
+      .deny { font-size: 14px; font-weight: 700; fill: #b91c1c; }
+    </style>
+  </defs>
+
+  <rect width="1120" height="700" fill="#f6f4ee"/>
+  <text x="560" y="38" text-anchor="middle" font-size="24" font-weight="700" fill="#16212b">HelioGrid campus microgrid: IEC 62443 zones and conduits (dual stack)</text>
+  <text x="560" y="62" text-anchor="middle" class="small">University of Babylon, Hillah pilot. One ISR router-on-a-stick (ECOGRID-FW-01) enforces every conduit with ZBFW + IPv4/IPv6 ACLs.</text>
+
+  <!-- ZONE_OT -->
+  <rect x="30" y="90" width="300" height="570" rx="14" fill="#fff7ed" stroke="#9a3f00" stroke-width="2.5"/>
+  <text x="48" y="122" class="zone-title">ZONE_OT</text>
+  <text x="48" y="142" class="zone-sub">VLAN 10 · SL-3 · 10.0.1.0/24</text>
+  <text x="48" y="160" class="zone-sub">fd00:ec0:1::/64</text>
+  <rect x="46" y="178" width="268" height="132" rx="8" fill="#ffffff" stroke="#9a3f00"/>
+  <text x="60" y="200" class="node-b">SolarBank S1-S4 (node 0-3)</text>
+  <text x="60" y="220" class="node">135 kWp each · 540 kWp total</text>
+  <text x="60" y="240" class="node">max 68.0 °C · 10.0.1.11-.14</text>
+  <text x="60" y="260" class="node">C++17 sector_sim RTU threads</text>
+  <text x="60" y="280" class="node">AES-256-GCM key 1, Hamming(7,4)</text>
+  <text x="60" y="300" class="node">RF noise injected before sendto()</text>
+  <rect x="46" y="322" width="268" height="132" rx="8" fill="#ffffff" stroke="#0f6b63"/>
+  <text x="60" y="344" class="node-b">BatteryVault B1-B4 (node 4-7)</text>
+  <text x="60" y="364" class="node">250 kWh each · 1,000 kWh total</text>
+  <text x="60" y="384" class="node">max 50.0 °C · 10.0.1.21-.24</text>
+  <text x="60" y="404" class="node">Edge SIS: SoC floor 20 % (80 % DoD)</text>
+  <text x="60" y="424" class="node">rejects SET_TARGET_SOC &lt; 20 %</text>
+  <text x="60" y="444" class="node">verdict returned in signed ACK</text>
+  <rect x="46" y="466" width="268" height="164" rx="8" fill="#ffffff" stroke="#6d28d9"/>
+  <text x="60" y="488" class="node-b">FiltrationBay F1-F4 (node 8-11)</text>
+  <text x="60" y="508" class="node">120 kW load each · 10.0.1.31-.34</text>
+  <text x="60" y="528" class="node">max 52 °C · PM2.5 180 · TDS 350</text>
+  <text x="60" y="548" class="node-b" fill="#b91c1c">F2 (node 9): MAINTENANCE + LOTO</text>
+  <text x="60" y="568" class="node">edgeInterlockLocked = true</text>
+  <text x="60" y="588" class="node">every actuation rejected at the edge</text>
+  <text x="60" y="608" class="node">(REJECT_MAINTENANCE_LOTO)</text>
+
+  <!-- ZONE_DMZ -->
+  <rect x="430" y="90" width="260" height="180" rx="14" fill="#eff6ff" stroke="#1d4ed8" stroke-width="2.5"/>
+  <text x="446" y="122" class="zone-title">ZONE_DMZ</text>
+  <text x="446" y="140" class="zone-sub">VLAN 20 · SL-3 · 10.0.2.0/24</text>
+  <rect x="446" y="152" width="228" height="106" rx="8" fill="#ffffff" stroke="#1d4ed8"/>
+  <text x="458" y="172" class="node-b">Java 17 SCADA gateway</text>
+  <text x="458" y="191" class="node">10.0.2.10 · fd00:ec0:2::10</text>
+  <text x="458" y="210" class="node">UDP 5001 in · UDP 5002 out</text>
+  <text x="458" y="229" class="node">rate limit · anti-replay · GCM</text>
+  <text x="458" y="248" class="small">entropy · breaker · fsync WAL</text>
+
+  <!-- ZONE_IT -->
+  <rect x="790" y="90" width="300" height="570" rx="14" fill="#f0fdf4" stroke="#166534" stroke-width="2.5"/>
+  <text x="808" y="122" class="zone-title">ZONE_IT</text>
+  <text x="808" y="142" class="zone-sub">VLAN 30 · SL-2 · 10.0.3.0/24</text>
+  <text x="808" y="160" class="zone-sub">fd00:ec0:3::/64</text>
+  <rect x="806" y="178" width="268" height="150" rx="8" fill="#ffffff" stroke="#166534"/>
+  <text x="820" y="200" class="node-b">PostgreSQL 16 (3NF SSOT)</text>
+  <text x="820" y="220" class="node">10.0.3.20 · fd00:ec0:3::20</text>
+  <text x="820" y="240" class="node">UNIQUE (node, boot_epoch, seq)</text>
+  <text x="820" y="260" class="node">reserve_resource(): FOR UPDATE</text>
+  <text x="820" y="280" class="node">LOTO + 80 % DoD re-checked in SQL</text>
+  <text x="820" y="300" class="node">JSONB audit_logs trigger</text>
+  <rect x="806" y="346" width="268" height="130" rx="8" fill="#ffffff" stroke="#166534"/>
+  <text x="820" y="368" class="node-b">NOC web console (WCAG 2.2 AA)</text>
+  <text x="820" y="388" class="node">10.0.3.30 · operator workstations</text>
+  <text x="820" y="408" class="node">live SSE from gateway :8443</text>
+  <text x="820" y="428" class="node">offline Digital Twin over file://</text>
+  <text x="820" y="448" class="node">chaos: dust, BER, flood, DB blackout</text>
+  <text x="820" y="466" class="small">only host allowed to SSH the firewall</text>
+
+  <!-- Firewall and trunks -->
+  <line x1="330" y1="380" x2="460" y2="362" stroke="#4b5563" stroke-width="1.5"/>
+  <line x1="560" y1="270" x2="560" y2="300" stroke="#4b5563" stroke-width="1.5"/>
+  <line x1="660" y1="337" x2="790" y2="337" stroke="#4b5563" stroke-width="1.5"/>
+  <text x="352" y="364" class="small">Gi0/0.10</text>
+  <text x="566" y="290" class="small">Gi0/0.20</text>
+  <text x="666" y="354" class="small">Gi0/0.30</text>
+  <rect x="460" y="300" width="200" height="110" rx="12" fill="#16212b"/>
+  <text x="560" y="326" text-anchor="middle" font-size="16" font-weight="700" fill="#ffffff">ECOGRID-FW-01</text>
+  <text x="560" y="346" text-anchor="middle" font-size="12.5" fill="#e5e7eb">Cisco IOS-XE ZBFW</text>
+  <text x="560" y="364" text-anchor="middle" font-size="12.5" fill="#e5e7eb">uRPF · class-default drop log</text>
+  <text x="560" y="382" text-anchor="middle" font-size="12.5" fill="#e5e7eb">IPv4 + IPv6 ACL per conduit</text>
+  <text x="560" y="400" text-anchor="middle" font-size="12.5" fill="#e5e7eb">SSH only from 10.0.3.30</text>
+
+  <!-- Conduits -->
+  <path d="M314,205 C372,205 392,185 444,185" fill="none" stroke="#9a3f00" stroke-width="3" marker-end="url(#arrow)"/>
+  <path d="M444,236 C392,236 372,262 316,262" fill="none" stroke="#1d4ed8" stroke-width="3" marker-end="url(#arrow)"/>
+  <path d="M674,200 C736,200 746,214 804,214" fill="none" stroke="#1d4ed8" stroke-width="3" marker-end="url(#arrow)"/>
+  <path d="M806,410 C742,410 722,300 692,262" fill="none" stroke="#166534" stroke-width="3" marker-end="url(#arrow)"/>
+  <g font-size="12" font-weight="700" text-anchor="middle">
+    <circle cx="380" cy="195" r="13" fill="#ffffff" stroke="#9a3f00" stroke-width="2"/><text x="380" y="199" fill="#16212b">C1</text>
+    <circle cx="380" cy="250" r="13" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/><text x="380" y="254" fill="#16212b">C2</text>
+    <circle cx="740" cy="207" r="13" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/><text x="740" y="211" fill="#16212b">C3</text>
+    <circle cx="742" cy="352" r="13" fill="#ffffff" stroke="#166534" stroke-width="2"/><text x="742" y="356" fill="#16212b">C4</text>
+  </g>
+
+  <!-- Conduit legend -->
+  <rect x="350" y="438" width="420" height="140" rx="10" fill="#ffffff" stroke="#4b5563"/>
+  <text x="366" y="462" class="conduit">Conduits (all else: class-default drop)</text>
+  <text x="366" y="484" class="node"><tspan font-weight="700">C1</tspan>  OT → DMZ  UDP 5001  uplink, policed 2 Mbit/s</text>
+  <text x="366" y="504" class="node"><tspan font-weight="700">C2</tspan>  DMZ → OT  UDP 5002  downlink, ACK returns statefully</text>
+  <text x="366" y="524" class="node"><tspan font-weight="700">C3</tspan>  DMZ → IT  TCP 5432  gateway JDBC only (no 1433)</text>
+  <text x="366" y="544" class="node"><tspan font-weight="700">C4</tspan>  IT → DMZ  TCP 8443  REST + SSE for the NOC</text>
+  <text x="366" y="564" class="node"><tspan font-weight="700">M1</tspan>  10.0.3.30 → firewall  TCP 22  SSHv2 management</text>
+
+  <!-- Implicit deny OT <-> IT -->
+  <line x1="314" y1="612" x2="806" y2="612" stroke="#b91c1c" stroke-width="2.5" stroke-dasharray="8 6"/>
+  <circle cx="560" cy="612" r="16" fill="#ffffff" stroke="#b91c1c" stroke-width="2.5"/>
+  <line x1="550" y1="602" x2="570" y2="622" stroke="#b91c1c" stroke-width="3"/>
+  <line x1="570" y1="602" x2="550" y2="622" stroke="#b91c1c" stroke-width="3"/>
+  <text x="560" y="648" text-anchor="middle" class="deny">No OT ↔ IT zone-pair: implicit deny</text>
+
+  <text x="560" y="688" text-anchor="middle" class="small">Source of truth: 5_database-sql-xml/xml/campus_microgrid.xml · rules: 3_network-cisco/cisco_ios_acls.cfg · checked by tools/verify_acl_matrix.py (28 flows)</text>
+</svg>

@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="EcoGrid Sentinel reservations: book solar energy, battery reserve or filtration time. Checked by the PostgreSQL reserve_resource() ACID function, with an offline fallback.">
+  <title>Reserve · EcoGrid Sentinel NOC</title>
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/style.css">
+  <script src="js/theme-init.js"></script>
+</head>
+<body data-page="reserve">
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="index.html">
+        <svg viewBox="0 0 32 32" aria-hidden="true" focusable="false"><circle cx="16" cy="16" r="7" fill="#f59e0b"/><g stroke="#f59e0b" stroke-width="2.5" stroke-linecap="round"><path d="M16 2v4M16 26v4M2 16h4M26 16h4M6 6l3 3M23 23l3 3M6 26l3-3M23 9l3-3"/></g></svg>
+        <span>EcoGrid Sentinel <small>HelioGrid Campus Microgrid NOC</small></span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="zones.html">Zones</a></li>
+          <li><a href="reserve.html" aria-current="page">Reserve</a></li>
+          <li><a href="architecture.html">Architecture</a></li>
+        </ul>
+      </nav>
+      <p class="mode-badge" id="mode-badge" data-mode="twin" role="status">Digital Twin</p>
+      <button type="button" class="theme-toggle" id="theme-toggle" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M21 14.5A9 9 0 0 1 9.5 3a9 9 0 1 0 11.5 11.5z"/></svg>
+        <span class="theme-toggle-label">Dark theme</span>
+      </button>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="container page-intro" aria-labelledby="page-title">
+      <span class="eyebrow">Allocation request · ACID reservation lock</span>
+      <h1 id="page-title">Reserve energy or filtration time</h1>
+      <p>Book a node for a lab session, an exam hall or a water purification run, and choose when the NOC should alert you. With the gateway running, the request goes to <code>POST /api/reserve</code> and the PostgreSQL function <code>reserve_resource()</code> locks the node row (<code>FOR UPDATE</code>) before it checks the rules. Offline, the same rules run in this browser and the receipt is kept here. Fields marked <span class="req" aria-hidden="true">*</span><span class="visually-hidden">with an asterisk</span> are required.</p>
+    </section>
+
+    <div class="container section form-layout">
+      <section class="card" aria-labelledby="form-title">
+        <h2 id="form-title">Allocation details</h2>
+
+        <div class="card error-summary" id="error-summary" tabindex="-1" aria-labelledby="error-summary-title" role="group" hidden>
+          <h2 id="error-summary-title">Please fix <span id="error-count">0</span> problem(s)</h2>
+          <ul id="error-list"></ul>
+        </div>
+
+        <form id="reserve-form" action="/api/reserve" method="post" novalidate>
+          <input type="hidden" name="csrf_token" id="csrf-token" value="issued-by-gateway">
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="requester-id">Student or lab ID <span class="req" aria-hidden="true">*</span></label>
+              <input type="text" id="requester-id" name="requester_id" required
+                     pattern="(UOB-[0-9]{4}-[0-9]{5}|LAB-[A-Z]{2,4}-[0-9]{2})"
+                     maxlength="14" autocomplete="off" autocapitalize="characters" spellcheck="false"
+                     aria-describedby="requester-id-hint requester-id-error">
+              <p class="hint" id="requester-id-hint">Student: UOB-2024-12345 · Lab: LAB-IT-07</p>
+              <p class="error" id="requester-id-error"></p>
+            </div>
+
+            <div class="field">
+              <label for="email">Campus email <span class="req" aria-hidden="true">*</span></label>
+              <input type="email" id="email" name="email" required
+                     pattern="[A-Za-z0-9._%+\-]+@uobabylon\.edu\.iq"
+                     maxlength="80" autocomplete="email" spellcheck="false"
+                     aria-describedby="email-hint email-error">
+              <p class="hint" id="email-hint">Must end in @uobabylon.edu.iq</p>
+              <p class="error" id="email-error"></p>
+            </div>
+
+            <div class="field">
+              <label for="zone">Zone <span class="req" aria-hidden="true">*</span></label>
+              <select id="zone" name="zone" required aria-describedby="zone-error">
+                <option value="">Choose a zone</option>
+                <option value="SOLAR_BANK">SolarBank (energy)</option>
+                <option value="BATTERY_VAULT">BatteryVault (stored reserve)</option>
+                <option value="FILTRATION_BAY">FiltrationBay (air / water time)</option>
+              </select>
+              <p class="error" id="zone-error"></p>
+            </div>
+
+            <div class="field">
+              <label for="node">Node <span class="req" aria-hidden="true">*</span></label>
+              <select id="node" name="node" required disabled aria-describedby="node-hint node-error">
+                <option value="">Choose a zone first</option>
+              </select>
+              <p class="hint" id="node-hint">Nodes under maintenance (lockout-tagout) cannot be booked.</p>
+              <p class="error" id="node-error"></p>
+            </div>
+
+            <div class="field">
+              <label for="start-date">Start date <span class="req" aria-hidden="true">*</span></label>
+              <input type="date" id="start-date" name="start_date" required aria-describedby="start-date-hint start-date-error">
+              <p class="hint" id="start-date-hint">Today or up to 14 days ahead. Slots start at 08:00 Baghdad time.</p>
+              <p class="error" id="start-date-error"></p>
+            </div>
+
+            <div class="field">
+              <label for="duration">Duration (hours) <span class="req" aria-hidden="true">*</span></label>
+              <input type="number" id="duration" name="duration" required min="1" max="4" step="1" value="1" inputmode="numeric" aria-describedby="duration-hint duration-error">
+              <p class="hint" id="duration-hint">Whole hours from 1 to 4.</p>
+              <p class="error" id="duration-error"></p>
+            </div>
+
+            <div class="field span-2">
+              <label for="threshold">Share of rated capacity</label>
+              <div class="range-row">
+                <input type="range" id="threshold" name="threshold" min="10" max="95" step="5" value="70" aria-valuetext="70 %" aria-describedby="threshold-hint threshold-error">
+                <output id="threshold-out" for="threshold" aria-hidden="true">70 %</output>
+              </div>
+              <p class="hint" id="threshold-hint">For a battery this is the depth of discharge you reserve. Alerts fire when the node passes this share.</p>
+              <p class="error" id="threshold-error"></p>
+            </div>
+
+            <fieldset class="span-2" id="priority-group" aria-describedby="priority-error">
+              <legend>Alert priority <span class="req" aria-hidden="true">*</span></legend>
+              <div class="choice-row">
+                <label class="choice"><input type="radio" id="priority-low" name="priority" value="low"> Low</label>
+                <label class="choice"><input type="radio" id="priority-normal" name="priority" value="normal"> Normal</label>
+                <label class="choice"><input type="radio" id="priority-critical" name="priority" value="critical"> Critical</label>
+              </div>
+              <p class="error" id="priority-error"></p>
+            </fieldset>
+
+            <fieldset class="span-2" id="channel-group" aria-describedby="channel-hint channel-error">
+              <legend>Alert channels <span class="req" aria-hidden="true">*</span></legend>
+              <div class="choice-row">
+                <label class="choice"><input type="checkbox" id="channel-dashboard" name="channels" value="dashboard"> Dashboard</label>
+                <label class="choice"><input type="checkbox" id="channel-email" name="channels" value="email"> Email</label>
+                <label class="choice"><input type="checkbox" id="channel-sms" name="channels" value="sms"> SMS</label>
+              </div>
+              <p class="hint" id="channel-hint">Pick at least one. Critical alerts must include SMS.</p>
+              <p class="error" id="channel-error"></p>
+            </fieldset>
+
+            <div class="field span-2">
+              <label for="notes">Purpose (optional)</label>
+              <textarea id="notes" name="notes" rows="3" maxlength="200" aria-describedby="notes-count"></textarea>
+              <p class="hint" id="notes-count">0 / 200 characters</p>
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn">Reserve allocation</button>
+            <p class="hint" id="submit-target">Checking where to send the request…</p>
+          </div>
+        </form>
+      </section>
+
+      <aside class="card" aria-labelledby="rules-title">
+        <h2 id="rules-title">Safety rules</h2>
+        <ul>
+          <li>Battery vaults never drop below 20 % charge, so a booking can reserve at most <strong>80 %</strong> depth of discharge (error EG002).</li>
+          <li>Filtration bays are capped at <strong>90 %</strong> and solar banks at <strong>95 %</strong> to protect pumps, HEPA fans and inverters (EG003).</li>
+          <li>All bookings on one node in one slot must stay under that ceiling (EG005).</li>
+          <li>A node under lockout-tagout, such as F2, cannot be booked (EG001).</li>
+          <li>Critical alerts always go out by SMS, because campus Wi-Fi drops during grid cuts (EG004).</li>
+        </ul>
+        <div class="card success-box" id="success-box" tabindex="-1" hidden>
+          <h2>Reservation confirmed</h2>
+          <p id="success-text"></p>
+          <p><a href="zones.html">See the node on the zone monitor</a></p>
+        </div>
+      </aside>
+    </div>
+
+    <section class="container section" aria-labelledby="receipts-title">
+      <div class="section-head">
+        <h2 id="receipts-title" tabindex="-1">Submission receipts</h2>
+        <button type="button" class="btn btn--danger" id="clear-receipts">Clear all receipts</button>
+      </div>
+      <section class="table-wrap" aria-labelledby="receipts-caption" tabindex="0">
+        <table id="receipts-table">
+          <caption id="receipts-caption">Your reservations <small>Newest first. Saved in this browser; the database copy is in the allocations table.</small></caption>
+          <thead>
+            <tr>
+              <th scope="col">Receipt</th>
+              <th scope="col">Requester</th>
+              <th scope="col">Node</th>
+              <th scope="col">Start</th>
+              <th scope="col">Hours</th>
+              <th scope="col">Share</th>
+              <th scope="col">Priority</th>
+              <th scope="col">Alerts</th>
+              <th scope="col">Stored in</th>
+              <th scope="col">Action</th>
+            </tr>
+          </thead>
+          <tbody id="receipts-body">
+            <tr><td colspan="10">No reservations yet.</td></tr>
+          </tbody>
+        </table>
+      </section>
+      <p class="visually-hidden" role="status" aria-live="polite" id="form-status"></p>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p>EcoGrid Sentinel v2.0 · 6-course capstone · University of Babylon, College of IT</p>
+      <p>Simulated microgrid. Not connected to real campus equipment.</p>
+    </div>
+  </footer>
+
+  <script src="js/topology.generated.js"></script>
+  <script src="js/codec-twin.js"></script>
+  <script src="js/app.js"></script>
+  <script src="js/chaos-and-modals.js"></script>
+</body>
+</html>

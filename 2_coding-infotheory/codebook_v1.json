@@ -1,0 +1,288 @@
+{
+  "codec_version": "codec_v1",
+  "description": "Static canonical Huffman code for quantized telemetry deltas (EcoGrid Sentinel v2.0).",
+  "alphabet": {
+    "delta_min": -15,
+    "delta_max": 15,
+    "escape_symbol": 31,
+    "escape_payload_bits": 16,
+    "symbol_to_delta": "delta = symbol - 15 (symbols 0..30)"
+  },
+  "model": {
+    "distribution": "Laplacian",
+    "scale_b": 1.6,
+    "escape_probability": 0.03,
+    "probability_floor": 0.0015,
+    "source_entropy_bits": 3.2959,
+    "expected_code_length_bits": 3.343,
+    "redundancy_bits": 0.0471
+  },
+  "canonical_rule": "sort symbols by (bit_length, symbol); code(0)=0; code(i)=(code(i-1)+1) << (len(i)-len(i-1))",
+  "bit_order": "MSB-first, final byte zero-padded; decoder stops after 5 fields",
+  "fields": [
+    "voltage_v_x10",
+    "current_a_x10",
+    "temp_c_x10",
+    "aux1 (solar: irradiance W/m2 | battery: soc_pct_x10 | filtration: pm25_ugm3_x10)",
+    "aux2 (filtration: tds_ppm | others: 0)"
+  ],
+  "keyframe_interval": 8,
+  "symbols": [
+    {
+      "symbol": 0,
+      "delta": -15,
+      "escape": false,
+      "bit_length": 9,
+      "code": "111110010",
+      "model_probability": 0.001476
+    },
+    {
+      "symbol": 1,
+      "delta": -14,
+      "escape": false,
+      "bit_length": 9,
+      "code": "111110011",
+      "model_probability": 0.001476
+    },
+    {
+      "symbol": 2,
+      "delta": -13,
+      "escape": false,
+      "bit_length": 9,
+      "code": "111110100",
+      "model_probability": 0.001476
+    },
+    {
+      "symbol": 3,
+      "delta": -12,
+      "escape": false,
+      "bit_length": 9,
+      "code": "111110101",
+      "model_probability": 0.001476
+    },
+    {
+      "symbol": 4,
+      "delta": -11,
+      "escape": false,
+      "bit_length": 9,
+      "code": "111110110",
+      "model_probability": 0.001476
+    },
+    {
+      "symbol": 5,
+      "delta": -10,
+      "escape": false,
+      "bit_length": 9,
+      "code": "111110111",
+      "model_probability": 0.001476
+    },
+    {
+      "symbol": 6,
+      "delta": -9,
+      "escape": false,
+      "bit_length": 9,
+      "code": "111111000",
+      "model_probability": 0.001476
+    },
+    {
+      "symbol": 7,
+      "delta": -8,
+      "escape": false,
+      "bit_length": 8,
+      "code": "11110110",
+      "model_probability": 0.001946
+    },
+    {
+      "symbol": 8,
+      "delta": -7,
+      "escape": false,
+      "bit_length": 8,
+      "code": "11110111",
+      "model_probability": 0.003636
+    },
+    {
+      "symbol": 9,
+      "delta": -6,
+      "escape": false,
+      "bit_length": 7,
+      "code": "1111000",
+      "model_probability": 0.006794
+    },
+    {
+      "symbol": 10,
+      "delta": -5,
+      "escape": false,
+      "bit_length": 6,
+      "code": "111010",
+      "model_probability": 0.012692
+    },
+    {
+      "symbol": 11,
+      "delta": -4,
+      "escape": false,
+      "bit_length": 5,
+      "code": "11010",
+      "model_probability": 0.023713
+    },
+    {
+      "symbol": 12,
+      "delta": -3,
+      "escape": false,
+      "bit_length": 4,
+      "code": "1010",
+      "model_probability": 0.044301
+    },
+    {
+      "symbol": 13,
+      "delta": -2,
+      "escape": false,
+      "bit_length": 4,
+      "code": "1011",
+      "model_probability": 0.082765
+    },
+    {
+      "symbol": 14,
+      "delta": -1,
+      "escape": false,
+      "bit_length": 3,
+      "code": "010",
+      "model_probability": 0.154626
+    },
+    {
+      "symbol": 15,
+      "delta": 0,
+      "escape": false,
+      "bit_length": 2,
+      "code": "00",
+      "model_probability": 0.288879
+    },
+    {
+      "symbol": 16,
+      "delta": 1,
+      "escape": false,
+      "bit_length": 3,
+      "code": "011",
+      "model_probability": 0.154626
+    },
+    {
+      "symbol": 17,
+      "delta": 2,
+      "escape": false,
+      "bit_length": 3,
+      "code": "100",
+      "model_probability": 0.082765
+    },
+    {
+      "symbol": 18,
+      "delta": 3,
+      "escape": false,
+      "bit_length": 4,
+      "code": "1100",
+      "model_probability": 0.044301
+    },
+    {
+      "symbol": 19,
+      "delta": 4,
+      "escape": false,
+      "bit_length": 5,
+      "code": "11011",
+      "model_probability": 0.023713
+    },
+    {
+      "symbol": 20,
+      "delta": 5,
+      "escape": false,
+      "bit_length": 6,
+      "code": "111011",
+      "model_probability": 0.012692
+    },
+    {
+      "symbol": 21,
+      "delta": 6,
+      "escape": false,
+      "bit_length": 7,
+      "code": "1111001",
+      "model_probability": 0.006794
+    },
+    {
+      "symbol": 22,
+      "delta": 7,
+      "escape": false,
+      "bit_length": 7,
+      "code": "1111010",
+      "model_probability": 0.003636
+    },
+    {
+      "symbol": 23,
+      "delta": 8,
+      "escape": false,
+      "bit_length": 8,
+      "code": "11111000",
+      "model_probability": 0.001946
+    },
+    {
+      "symbol": 24,
+      "delta": 9,
+      "escape": false,
+      "bit_length": 9,
+      "code": "111111001",
+      "model_probability": 0.001476
+    },
+    {
+      "symbol": 25,
+      "delta": 10,
+      "escape": false,
+      "bit_length": 9,
+      "code": "111111010",
+      "model_probability": 0.001476
+    },
+    {
+      "symbol": 26,
+      "delta": 11,
+      "escape": false,
+      "bit_length": 9,
+      "code": "111111011",
+      "model_probability": 0.001476
+    },
+    {
+      "symbol": 27,
+      "delta": 12,
+      "escape": false,
+      "bit_length": 9,
+      "code": "111111100",
+      "model_probability": 0.001476
+    },
+    {
+      "symbol": 28,
+      "delta": 13,
+      "escape": false,
+      "bit_length": 9,
+      "code": "111111101",
+      "model_probability": 0.001476
+    },
+    {
+      "symbol": 29,
+      "delta": 14,
+      "escape": false,
+      "bit_length": 9,
+      "code": "111111110",
+      "model_probability": 0.001476
+    },
+    {
+      "symbol": 30,
+      "delta": 15,
+      "escape": false,
+      "bit_length": 9,
+      "code": "111111111",
+      "model_probability": 0.001476
+    },
+    {
+      "symbol": 31,
+      "delta": null,
+      "escape": true,
+      "bit_length": 5,
+      "code": "11100",
+      "model_probability": 0.029513
+    }
+  ]
+}
