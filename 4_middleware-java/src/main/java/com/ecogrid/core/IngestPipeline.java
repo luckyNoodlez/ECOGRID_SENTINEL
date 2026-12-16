@@ -138,6 +138,8 @@ public final class IngestPipeline {
         public volatile String entropyClass = "WARMUP";
         public volatile double entropyHmm;
         public volatile int entropySamples;
+        public volatile String entropyTrigger = "TEMP";
+        public volatile Map<String, Object> entropyChannels = Map.of();
     }
 
     /** Key frames (seq % 8 == 0) per node, needed to undo the delta coding. Small LRU per node. */
@@ -356,14 +358,23 @@ public final class IngestPipeline {
         // ---- Stage 3: SEMANTIC entropy -----------------------------------------------------------------
         NodeLive n = nodes[o.nodeId];
         String before = n.entropyClass;
-        EntropyMonitor.Result er = entropy.update(o.nodeId, fields[WireCodec.F_TEMP]);
+        EntropyMonitor.MultiResult mr = entropy.updateChannels(o.nodeId, topology.node(o.nodeId).sector(), fields);
+        EntropyMonitor.Result er = mr.overall();
         n.entropyClass = er.classification();
         n.entropyHmm = er.hMm();
         n.entropySamples = er.samples();
+        n.entropyTrigger = mr.trigger().name();
+        Map<String, Object> chView = new LinkedHashMap<>();
+        for (Map.Entry<EntropyMonitor.Channel, EntropyMonitor.Result> e : mr.channels().entrySet()) {
+            chView.put(e.getKey().name(), com.ecogrid.util.MiniJson.obj("hmm", Math.round(e.getValue().hMm() * 1000.0) / 1000.0,
+                    "class", e.getValue().classification()));
+        }
+        n.entropyChannels = chView;
         if (er.anomalous() && !er.classification().equals(before)) {
             entropyAlerts.incrementAndGet();
             anomalies.raise("SEMANTIC", er.classification(), "CRITICAL", o.nodeId, o.bootEpoch, o.seq, source, er.hMm(),
-                    String.format("H_MM=%.3f bits over %d samples, %d occupied bins", er.hMm(), er.samples(), er.kHat()));
+                    String.format("%s channel: H_MM=%.3f bits over %d samples, %d occupied bins", mr.trigger().name(), er.hMm(),
+                            er.samples(), er.kHat()));
         }
         // ---- live view + Stage 4 hand-off --------------------------------------------------------------
         accepted.incrementAndGet();
@@ -464,7 +475,7 @@ public final class IngestPipeline {
         if ("BATTERY_VAULT".equals(spec.sector())) m.put("minSocPct", spec.minSocPct());
         if ("FILTRATION_BAY".equals(spec.sector())) { m.put("maxPm25", spec.maxPm25()); m.put("maxTds", spec.maxTdsPpm()); }
         m.put("entropy", com.ecogrid.util.MiniJson.obj("hmm", Math.round(n.entropyHmm * 1000.0) / 1000.0,
-                "class", n.entropyClass, "samples", n.entropySamples));
+                "class", n.entropyClass, "samples", n.entropySamples, "trigger", n.entropyTrigger, "channels", n.entropyChannels));
         return m;
     }
 }

@@ -84,6 +84,7 @@ final class SelfTest {
             Topology topo = t.topology(repoRoot, tmp);
             t.golden(vectors, topo);
             t.guard();
+            t.multiChannel();
             IngestPipelineFixture fx = t.pipeline(topo, tmp);
             t.resilience(topo, tmp, fx);
             t.reservations(topo);
@@ -300,6 +301,48 @@ final class SelfTest {
             System.out.printf("    [%s] entropy %-16s H_MM=%.4f k=%d %s%n", ok ? "PASS" : "FAIL", e.get("name"), r.hMm(), r.kHat(), r.classification());
         }
         System.out.printf("    frame vectors %d/10, entropy vectors %d/3%n", framePass, entPass);
+        endSection(name);
+    }
+
+    // ====================================================================================== 3b. multi-channel entropy
+    private void multiChannel() {
+        String name = "Stage 3 multi-channel residual entropy (v2.1)";
+        section(name);
+        java.util.Random r = new java.util.Random(1010);
+        // (a) temperature plausible, current fuzzed: the v2.0 temperature-only detector misses it, POWER catches it
+        EntropyMonitor m = new EntropyMonitor(12), legacy = new EntropyMonitor(12);
+        EntropyMonitor.MultiResult mr = null;
+        for (int i = 0; i < 300; i++) {
+            int temp = 410 + (int) Math.round(r.nextGaussian() * 1.2);
+            int[] f = {4000 + (int) Math.round(r.nextGaussian() * 3), r.nextInt(6000) - 3000, temp, 812, 0};
+            mr = m.updateChannels(2, "SOLAR_BANK", f);
+            legacy.update(2, temp);
+        }
+        check(!legacy.current(2).anomalous(), "temperature-only detector misses the current fuzzing (" + legacy.current(2).classification() + ")");
+        check(mr.overall().classification().equals("ANOMALY_FUZZING_SPOOF") && mr.trigger() == EntropyMonitor.Channel.POWER,
+                "multi-channel: current fuzzing -> ANOMALY_FUZZING_SPOOF on POWER (H_MM=" + fmt(mr.overall().hMm()) + ")");
+        // (b) steady temperature next to a live, noisy power reading: no longer a stuck false alarm
+        EntropyMonitor m2 = new EntropyMonitor(12);
+        for (int i = 0; i < 300; i++) {
+            mr = m2.updateChannels(5, "BATTERY_VAULT", new int[] {4000 + (int) Math.round(r.nextGaussian() * 3),
+                    1440 + (int) Math.round(r.nextGaussian() * 4), 302, 7400 + i / 10, 0});
+        }
+        check(mr.channels().get(EntropyMonitor.Channel.TEMP).classification().equals("ANOMALY_STUCK_REPLAY") && !mr.anomalous(),
+                "steady temperature with live power -> " + mr.overall().classification() + " (no false STUCK alarm)");
+        check(!mr.channels().get(EntropyMonitor.Channel.SOC).anomalous(),
+                "battery SoC charging ramp: 2nd-order residual stays " + mr.channels().get(EntropyMonitor.Channel.SOC).classification());
+        // (c) frozen snapshot of every field (cloned RTU replaying re-signed values) -> STUCK
+        EntropyMonitor m3 = new EntropyMonitor(12);
+        for (int i = 0; i < 100; i++) mr = m3.updateChannels(9, "FILTRATION_BAY", new int[] {4000, 1700, 330, 240, 152});
+        check(mr.overall().classification().equals("ANOMALY_STUCK_REPLAY"), "frozen snapshot on every channel -> ANOMALY_STUCK_REPLAY");
+        // (d) SoC fuzzing on an otherwise healthy battery node -> SOC channel
+        EntropyMonitor m4 = new EntropyMonitor(12);
+        for (int i = 0; i < 300; i++) {
+            mr = m4.updateChannels(6, "BATTERY_VAULT", new int[] {4000 + (int) Math.round(r.nextGaussian() * 3),
+                    1440 + (int) Math.round(r.nextGaussian() * 4), 302 + (int) Math.round(r.nextGaussian()), r.nextInt(1000), 0});
+        }
+        check(mr.anomalous() && mr.trigger() == EntropyMonitor.Channel.SOC, "SoC fuzzing -> " + mr.overall().classification() + " on " + mr.trigger());
+        System.out.println("    channels by sector: SOLAR {TEMP, POWER, IRRADIANCE}, BATTERY {TEMP, POWER, SOC}, FILTRATION {TEMP, POWER, PM25, TDS}");
         endSection(name);
     }
 
