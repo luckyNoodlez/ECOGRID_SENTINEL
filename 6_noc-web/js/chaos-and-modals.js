@@ -162,7 +162,8 @@
     d.querySelector(".modal-close").focus();
   }
   doc.addEventListener("click", function (e) {
-    var t = e.target.closest ? e.target.closest("[data-modal]") : null;
+    var el = /** @type {Element} */ (e.target);
+    var t = el && el.closest ? el.closest("[data-modal]") : null;
     if (t) { e.preventDefault(); openModal(t.getAttribute("data-modal"), t); }
   });
   Array.prototype.forEach.call(doc.querySelectorAll("[data-modal]"), function (b) { b.setAttribute("aria-haspopup", "dialog"); });
@@ -173,7 +174,7 @@
     global.EcoGridChaos = { open: openModal, modals: Object.keys(MODALS) };
     return;
   }
-  var berRange = byId("chaos-ber"), berOut = byId("chaos-ber-out"), berApply = byId("chaos-ber-apply");
+  var berRange = /** @type {HTMLInputElement} */ (byId("chaos-ber")), berOut = byId("chaos-ber-out"), berApply = byId("chaos-ber-apply");
   var floodBtn = byId("chaos-flood"), dbBtn = byId("chaos-db");
   var berDirty = false, berSynced = false;
 

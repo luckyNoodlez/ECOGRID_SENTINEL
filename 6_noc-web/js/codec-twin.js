@@ -76,6 +76,10 @@
     }
     return t;
   })();
+  /**
+   * IEEE 802.3 CRC-32 (reflected, poly 0xEDB88320), as in rtu_frame.hpp and WireCodec.java.
+   * @param {Uint8Array} b @param {number} [off] @param {number} [len] @returns {number} unsigned 32-bit CRC
+   */
   function crc32(b, off, len) {
     var c = 0xFFFFFFFF;
     for (var i = off; i < off + len; i++) c = CRC_TABLE[(c ^ b[i]) & 0xFF] ^ (c >>> 8);
@@ -84,11 +88,13 @@
 
   // ------------------------------------------------------------------------------------------ Hamming(7,4)
   // codeword bits [p1 p2 d3 p4 d2 d1 d0] = bit6..bit0
+  /** @param {number} n data nibble 0..15 @returns {number} 7-bit codeword */
   function hammingEncode(n) {
     var d3 = (n >> 3) & 1, d2 = (n >> 2) & 1, d1 = (n >> 1) & 1, d0 = n & 1;
     var p1 = d3 ^ d2 ^ d0, p2 = d3 ^ d1 ^ d0, p4 = d2 ^ d1 ^ d0;
     return (p1 << 6) | (p2 << 5) | (d3 << 4) | (p4 << 3) | (d2 << 2) | (d1 << 1) | d0;
   }
+  /** @param {number} cw 7-bit codeword (may carry one bit error) @returns {number} data nibble in bits 0..3, 0x100 set when a bit was corrected */
   function hammingDecode(cw) {
     var s1 = ((cw >> 6) ^ (cw >> 4) ^ (cw >> 2) ^ cw) & 1;
     var s2 = ((cw >> 5) ^ (cw >> 4) ^ (cw >> 1) ^ cw) & 1;
@@ -97,10 +103,17 @@
     if (syn !== 0) { cw ^= 1 << (7 - syn); fixed = 0x100; }
     return fixed | (((cw >> 4) & 1) << 3) | (((cw >> 2) & 1) << 2) | (((cw >> 1) & 1) << 1) | (cw & 1);
   }
-  /** Wire bit of codeword row, codeword bit col (0 = p1) for a block interleaver of `depth` codewords (v2.1: 96). */
+  /**
+   * Wire bit of codeword row, codeword bit col (0 = p1) for a block interleaver of `depth` codewords (v2.1: 96).
+   * @param {number} row @param {number} col @param {number} depth @returns {number}
+   */
   function interleavePosition(row, col, depth) {
     return Math.floor(row / depth) * 7 * depth + col * depth + (row % depth);
   }
+  /**
+   * 48 B frame -> 96 Hamming(7,4) codewords, block-interleaved into the 84 B wire frame.
+   * @param {Uint8Array} raw48 @param {number} [depth] interleaver depth (default C.INTERLEAVE_DEPTH) @returns {Uint8Array}
+   */
   function fecEncode(raw48, depth) {
     depth = depth || C.INTERLEAVE_DEPTH;
     var out = new Uint8Array(C.WIRE_BYTES);
@@ -112,6 +125,10 @@
     }
     return out;
   }
+  /**
+   * De-interleave and Hamming-repair an 84 B wire frame into out48.
+   * @param {Uint8Array} wire84 @param {Uint8Array} out48 @param {number} [depth] @returns {number} bits corrected
+   */
   function fecDecode(wire84, out48, depth) {
     depth = depth || C.INTERLEAVE_DEPTH;
     var repairs = 0;
@@ -240,7 +257,10 @@
     for (var i = 0; i < 16; i++) s[i] ^= ekj0[i];
     return s;
   }
-  /** AES-256-GCM with a 96-bit IV; returns ciphertext || 16-byte tag. */
+  /**
+   * AES-256-GCM with a 96-bit IV; returns ciphertext || 16-byte tag.
+   * @param {Uint8Array} key 32 B @param {Uint8Array} iv 12 B @param {Uint8Array} aad @param {Uint8Array} pt @returns {Uint8Array}
+   */
   function gcmEncrypt(key, iv, aad, pt) {
     var ctx = gcmContext(key), ct = gctr(ctx.rk, iv, pt), tag = tagFor(ctx, iv, aad, ct);
     var out = new Uint8Array(ct.length + 16);
@@ -248,12 +268,19 @@
     out.set(tag, ct.length);
     return out;
   }
-  /** Returns the plaintext, or null when the tag does not verify (constant-time compare). */
+  /**
+   * Returns the plaintext, or null when the tag does not verify (constant-time compare).
+   * @param {Uint8Array} key @param {Uint8Array} iv @param {Uint8Array} aad @param {Uint8Array} ctTag @returns {Uint8Array|null}
+   */
   function gcmDecrypt(key, iv, aad, ctTag) {
     var ctx = gcmContext(key), ct = ctTag.subarray(0, ctTag.length - 16), tag = tagFor(ctx, iv, aad, ct), diff = 0;
     for (var i = 0; i < 16; i++) diff |= tag[i] ^ ctTag[ctTag.length - 16 + i];
     return diff === 0 ? gctr(ctx.rk, iv, ct) : null;
   }
+  /**
+   * 96-bit GCM IV rebuilt from the AAD: node(1) | key_id(1) | boot_epoch(2) | seq(4) | unix_ts(4).
+   * @param {number} node @param {number} keyId @param {number} epoch @param {number} seq @param {number} ts @returns {Uint8Array}
+   */
   function buildIv(node, keyId, epoch, seq, ts) {
     var iv = new Uint8Array(12);
     iv[0] = node; iv[1] = keyId; put16(iv, 2, epoch); put32(iv, 4, seq); put32(iv, 8, ts);
@@ -410,9 +437,17 @@
     r.payload = pt;
     return r;
   }
+  /**
+   * Gateway receive path for one 84 B wire frame: FEC repair, CRC-32, header checks, GCM verify, payload decode.
+   * @param {{uplink: Uint8Array, downlink: Uint8Array}} keys @param {Uint8Array} wire84
+   */
   function openWire(keys, wire84) { return decrypt(unwrap(wire84), keys); }
 
-  /** Inject independent bit errors with probability ber into a copy of the wire frame; returns {wire, flipped}. */
+  /**
+   * Inject independent bit errors with probability ber into a copy of the wire frame.
+   * @param {Uint8Array} wire @param {number} ber 0..1 @param {function(): number} rand uniform [0,1)
+   * @returns {{wire: Uint8Array, flipped: number}}
+   */
   function injectNoise(wire, ber, rand) {
     var out = new Uint8Array(wire), flipped = 0;
     if (ber <= 0) return { wire: out, flipped: 0 };
@@ -429,6 +464,10 @@
 
   // ------------------------------------------------------------------------------------------ entropy
   function entropySymbol(delta) { return (((delta + 32) % C.BINS) + C.BINS) % C.BINS; }
+  /**
+   * Miller-Madow entropy verdict for a window of n samples (thresholds 0.35 / 1.40-3.20 / 5.00 bits).
+   * @param {number} hmm corrected entropy in bits @param {number} n samples in the window @returns {string}
+   */
   function classify(hmm, n) {
     if (n < C.MIN_SAMPLES) return "WARMUP";
     if (hmm < C.H_STUCK) return "ANOMALY_STUCK_REPLAY";
@@ -462,7 +501,12 @@
   };
 
   // ------------------------------------------------------------------------------------------ Edge SIS
-  /** Same interlock logic as the C++ RTU (authoritative) and the Java mirror. Returns the verdict name. */
+  /**
+   * Same interlock logic as the C++ RTU (authoritative) and the Java mirror. Returns the verdict name.
+   * @param {{opcode: number, target: number, argX10: number, role: number}} cmd
+   * @param {boolean} locked @param {boolean} maintenance @param {number} tempC @param {string} sector
+   * @param {number} minSocPct @param {number} maxTempC @returns {string}
+   */
   function evaluateEdgeSis(cmd, locked, maintenance, tempC, sector, minSocPct, maxTempC) {
     var actuation = cmd.opcode >= C.OP_SET_STATE && cmd.opcode <= C.OP_ALLOCATE_LOAD;
     if (!actuation) return cmd.role >= C.ROLE_ADMIN ? SIS[0] : SIS[4];
@@ -493,7 +537,11 @@
    * bookings = existing receipts [{node, start_date, threshold, status}]. Throws {code, httpStatus, message}.
    */
   function checkReservation(req, bookings, runtimeNode) {
-    function fail(code, status, msg) { var e = new Error(msg); e.code = code; e.httpStatus = status; throw e; }
+    /** @param {string} code @param {number} status @param {string} msg @returns {never} */
+    function fail(code, status, msg) {
+      var e = /** @type {Error & {code: string, httpStatus: number}} */ (new Error(msg));
+      e.code = code; e.httpStatus = status; throw e;
+    }
     if (!REQUESTER_RE.test(req.requester_id || "")) fail("EG422", 422, "requester ID must look like UOB-2024-12345 or LAB-EE-07");
     if (!EMAIL_RE.test(req.email || "")) fail("EG422", 422, "e-mail must end with @uobabylon.edu.iq");
     if (!(req.duration >= 1 && req.duration <= 4)) fail("EG422", 422, "duration must be 1 to 4 hours");
@@ -982,7 +1030,7 @@
       ack[0] = 0xAC; ack[1] = parsed.opcode; ack[2] = parsed.target; ack[3] = SIS.indexOf(v); put32(ack, 4, seq);
       var ackFrame = sealFrame(this.keys.uplink, ackNode, C.KEY_UPLINK, this.bootEpoch, ackRt.seq++, Math.floor(Date.now() / 1000), ack, 8,
         C.FLAG_CMD_FRAME | (v === SIS[0] ? 0 : C.FLAG_INTERLOCK));
-      var got = this.ingest(injectNoise(fecEncode(ackFrame), this.chaosState.ber, this.rand).wire);
+      var got = /** @type {any} */ (this.ingest(injectNoise(fecEncode(ackFrame), this.chaosState.ber, this.rand).wire));
       if (got && got.ack) verdict = SIS[got.ack.payload[3]] || SIS[4];
     }
     result.attempts = attempts - 1;
@@ -1026,6 +1074,7 @@
   /** Same contract as POST /api/chaos. */
   Twin.prototype.chaos = function (type, body) {
     body = body || {};
+    /** @type {Object<string, any>} */
     var r;
     if (type === "dust") {
       var on = body.enabled === undefined ? !this.chaosState.dust : !!body.enabled;

@@ -19,7 +19,19 @@
   var doc = global.document;
 
   // ------------------------------------------------------------------------------------------ helpers
+  /**
+   * @param {string} id
+   * @returns {HTMLElement}
+   */
   function byId(id) { return doc.getElementById(id); }
+  /**
+   * Creates an element with an optional class and text (never innerHTML, so no markup injection).
+   * @template {keyof HTMLElementTagNameMap} K
+   * @param {K} tag
+   * @param {string|null} [className]
+   * @param {*} [text]
+   * @returns {HTMLElementTagNameMap[K]}
+   */
   function makeEl(tag, className, text) {
     var el = doc.createElement(tag);
     if (className) el.className = className;
@@ -348,11 +360,11 @@
       var t = s.totals;
       setText("kpi-updated", sourceLabel(s) + " · updated " + clock(s.generatedAt));
       setText("kpi-solar", fmt(t.solarKw, 0));
-      var sm = byId("kpi-solar-meter");
+      var sm = /** @type {HTMLMeterElement} */ (byId("kpi-solar-meter"));
       sm.value = Math.max(0, t.solarKw);
       sm.textContent = fmt(t.solarKw, 0) + " kW of 540 kWp";
       setText("kpi-battery", fmt(t.avgSocPct, 1));
-      var bm = byId("kpi-battery-meter");
+      var bm = /** @type {HTMLMeterElement} */ (byId("kpi-battery-meter"));
       bm.value = t.avgSocPct || 0;
       bm.textContent = fmt(t.avgSocPct, 1) + " % charged";
       setText("kpi-battery-note", fmt(t.storedKwh, 0) + " kWh stored of 1,000 kWh · SIS floor 20 %");
@@ -702,11 +714,16 @@
 
   // =========================================================================================== reserve
   function initReserve() {
-    var form = byId("reserve-form");
-    var f = {
+    var form = /** @type {HTMLFormElement} */ (byId("reserve-form"));
+    /**
+     * @type {{id: HTMLInputElement, email: HTMLInputElement, zone: HTMLSelectElement, node: HTMLSelectElement,
+     *         date: HTMLInputElement, duration: HTMLInputElement, threshold: HTMLInputElement,
+     *         out: HTMLOutputElement, notes: HTMLTextAreaElement}}
+     */
+    var f = /** @type {any} */ ({
       id: byId("requester-id"), email: byId("email"), zone: byId("zone"), node: byId("node"), date: byId("start-date"),
       duration: byId("duration"), threshold: byId("threshold"), out: byId("threshold-out"), notes: byId("notes")
-    };
+    });
     var today = new Date(), max = new Date(Date.now() + 14 * 86400000);
     function iso(d) { return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); }
     f.date.min = iso(today);
@@ -817,7 +834,7 @@
       }
       return msg;
     }
-    [["id", f.id], ["email", f.email], ["date", f.date], ["duration", f.duration]].forEach(function (x) {
+    /** @type {Array<[string, HTMLInputElement]>} */ ([["id", f.id], ["email", f.email], ["date", f.date], ["duration", f.duration]]).forEach(function (x) {
       x[1].addEventListener("blur", function () { if (x[1].value) validate(x[0]); });
       x[1].addEventListener("input", function () { if (x[1].getAttribute("aria-invalid") === "true") validate(x[0]); });
     });
@@ -855,9 +872,9 @@
       var payload = {
         node: f.node.value, requester_id: f.id.value.trim().toUpperCase(), email: f.email.value.trim(), start_date: f.date.value,
         duration: Number(f.duration.value), threshold: Number(f.threshold.value), priority: priority(), channels: channels(),
-        notes: f.notes.value.trim() || null, csrf_token: byId("csrf-token").value
+        notes: f.notes.value.trim() || null, csrf_token: /** @type {HTMLInputElement} */ (byId("csrf-token")).value
       };
-      var submit = form.querySelector('button[type="submit"]');
+      var submit = /** @type {HTMLButtonElement} */ (form.querySelector('button[type="submit"]'));
       submit.disabled = true;
       Source.reserve(payload).then(function (r) {
         if (!r.ok) {
