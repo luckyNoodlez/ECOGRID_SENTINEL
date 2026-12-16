@@ -6,10 +6,15 @@
 //  * one downlink thread on UDP 5002 that authenticates key-2 command frames, enforces the
 //    Edge Safety Instrumented System (LOTO, 80 % DoD, thermal, role) and returns signed ACK frames;
 //  * a chaos engine driven by authenticated ADMIN commands: dust storm, BER, 10k msg/s flood
-//    (+ a compromised node emitting fuzzed values for the entropy detector).
+//    (+ a compromised node emitting fuzzed values for the entropy detector);
+//  * v2.1: every sensor read and actuation goes through IPlantBus (plant_bus.hpp): the physics simulator by
+//    default, or a Modbus RTU master + GPIO LOTO inputs on real hardware (--plant modbus), with an in-process
+//    simulated RS-485 bus (--plant modbus-loopback) that drives the hardware code path end to end.
 //
 // Usage: sector_sim [--gateway HOST] [--port 5001] [--listen 5002] [--rate-hz 4] [--ber 0.015]
 //                   [--duration SEC] [--state-dir DIR] [--sim-hour H] [--seed N] [--quiet] [--self-test]
+//                   [--plant sim|modbus|modbus-loopback] [--serial PORT] [--baud 19200]
+//                   [--gpio-chip /dev/gpiochip0] [--loto NODE:LINE,...] [--relay NODE:LINE,...]
 // Environment (overridden by flags): DMZ_GATEWAY_HOST, DMZ_UDP_PORT, DOWNLINK_UDP_PORT, RTU_RATE_HZ,
 //   RF_NOISE_BER, RTU_STATE_DIR, RTU_SIM_HOUR, ECOGRID_UPLINK_KEY_HEX, ECOGRID_DOWNLINK_KEY_HEX
 #include <algorithm>
@@ -22,8 +27,10 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -32,6 +39,7 @@
 #include "crypto_huffman.hpp"
 #include "downlink_guard.hpp"
 #include "net_socket.hpp"
+#include "plant_bus.hpp"
 #include "rtu_frame.hpp"
 #include "topology_generated.hpp"
 
@@ -71,7 +79,34 @@ struct Options {
     Key256 uplink{};
     Key256 downlink{};
     bool production = false;
+    // v2.1 plant I/O
+    std::string plant = "sim";
+    std::string serial;
+    unsigned baud = 19200;
+    std::string gpio_chip;
+    std::map<int, unsigned> loto_lines;
+    std::map<int, unsigned> relay_lines;
 };
+
+std::map<int, unsigned> parse_line_map(const std::string& spec) {
+    std::map<int, unsigned> m;
+    std::size_t pos = 0;
+    while (pos < spec.size()) {
+        std::size_t end = spec.find(',', pos);
+        if (end == std::string::npos) end = spec.size();
+        const std::string item = spec.substr(pos, end - pos);
+        const std::size_t c = item.find(':');
+        if (c == std::string::npos) throw std::runtime_error("expected NODE:LINE in '" + item + "'");
+        std::string node = item.substr(0, c);
+        int id = -1;
+        for (int i = 0; i < 12; ++i) if (node == topology::kNodes[i].code) id = i;
+        if (id < 0) id = std::stoi(node);
+        if (id < 0 || id > MAX_NODE_ID) throw std::runtime_error("bad node in '" + item + "'");
+        m[id] = static_cast<unsigned>(std::stoul(item.substr(c + 1)));
+        pos = end + 1;
+    }
+    return m;
+}
 
 // Key used only by --self-test: the demo key in a dev build, fresh random bytes in a release build (which carries
 // no key material in its image at all).
@@ -126,9 +161,17 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--seed") o.seed = std::stoull(next());
         else if (a == "--quiet") o.quiet = true;
         else if (a == "--self-test") o.self_test = true;
+        else if (a == "--plant") o.plant = next();
+        else if (a == "--serial") o.serial = next();
+        else if (a == "--baud") o.baud = static_cast<unsigned>(std::stoul(next()));
+        else if (a == "--gpio-chip") o.gpio_chip = next();
+        else if (a == "--loto") o.loto_lines = parse_line_map(next());
+        else if (a == "--relay") o.relay_lines = parse_line_map(next());
         else if (a == "--help" || a == "-h") {
             std::printf("sector_sim [--gateway HOST] [--port 5001] [--listen 5002] [--rate-hz 4] [--ber 0.015]\n"
-                        "           [--duration SEC] [--state-dir DIR] [--sim-hour H] [--seed N] [--quiet] [--self-test]\n");
+                        "           [--duration SEC] [--state-dir DIR] [--sim-hour H] [--seed N] [--quiet] [--self-test]\n"
+                        "           [--plant sim|modbus|modbus-loopback] [--serial PORT] [--baud 19200]\n"
+                        "           [--gpio-chip /dev/gpiochip0] [--loto NODE:LINE,...] [--relay NODE:LINE,...]\n");
             std::exit(0);
         } else throw std::runtime_error("unknown option " + a);
     }
@@ -150,6 +193,10 @@ Options parse_options(int argc, char** argv) {
         if (!have_down) o.downlink = demo_key(false);
 #endif
     }
+    if (auto v = env("RTU_PLANT"); v && o.plant == "sim") o.plant = v;
+    if (o.plant != "sim" && o.plant != "modbus" && o.plant != "modbus-loopback")
+        throw std::runtime_error("--plant must be sim, modbus or modbus-loopback");
+    if (o.plant == "modbus" && o.serial.empty()) throw std::runtime_error("--plant modbus needs --serial PORT");
     o.rate_hz = std::clamp(o.rate_hz, 0.2, 50.0);
     o.ber = std::clamp(o.ber, 0.0, 0.05);
     return o;
@@ -177,188 +224,26 @@ uint16_t next_boot_epoch(const std::string& dir) {
     return epoch;
 }
 
-double sun_factor(double hour) {
-    if (hour < 6.0 || hour > 18.0) return 0.0;
-    return std::sin(3.14159265358979323846 * (hour - 6.0) / 12.0);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Shared microgrid physics model (thread-safe)
-// ---------------------------------------------------------------------------------------------
-struct NodeRuntime {
-    bool locked = false;
-    bool maintenance = false;
-    uint8_t state = 0;          // 0 ACTIVE, 1 STANDBY, 2 MAINTENANCE, 3 FAULT
-    double target_soc = 0.0;    // operator floor above the SIS floor (battery)
-    double extra_load_kw = 0.0; // reservations
-    double power_kw = 0.0;      // + generation/charging, - discharging
-    double temp_drift = 0.0;
-    double last_temp_c = 30.0;
-    bool load_shed = false;
-};
-
-class Plant {
-public:
-    explicit Plant(double sim_hour) : sim_hour_(sim_hour), t0_(Clock::now()), last_(t0_) {
-        const double soc0[4] = {76.0, 74.5, 78.0, 75.5};
-        for (int i = 0; i < 12; ++i) {
-            rt_[i].locked = topology::kNodes[i].edge_interlock_locked;
-            rt_[i].maintenance = topology::kNodes[i].maintenance;
-            rt_[i].state = rt_[i].maintenance ? 2 : 0;
-        }
-        for (int i = 0; i < 4; ++i) soc_[i] = soc0[i];
-        advance();
-    }
-
-    std::atomic<bool> dust{false};
-    std::atomic<int> fuzz_node{-1};
-
-    double hour() const {
-        if (sim_hour_ >= 0.0) return std::fmod(sim_hour_ + now_s(t0_) / 3600.0, 24.0);
-        const std::time_t t = std::time(nullptr);
-        const std::tm* lt = std::localtime(&t);
-        return lt->tm_hour + lt->tm_min / 60.0 + lt->tm_sec / 3600.0;
-    }
-
-    void advance() {
-        std::lock_guard<std::mutex> lk(mu_);
-        const auto now = Clock::now();
-        const double dt = std::chrono::duration<double>(now - last_).count();
-        last_ = now;
-        const double h = hour();
-        const bool d = dust.load();
-        irradiance_ = 1000.0 * sun_factor(h) * (d ? 0.25 : 1.0);
-        double solar = 0.0, filt = 0.0;
-        for (int i = 0; i < 4; ++i) {
-            const double vary = 0.97 + 0.02 * i;
-            rt_[i].power_kw = (rt_[i].state == 0) ? topology::kNodes[i].capacity * irradiance_ / 1000.0 * 0.85 * vary : 0.0;
-            solar += rt_[i].power_kw;
-        }
-        for (int i = 8; i < 12; ++i) {
-            const bool on = rt_[i].state == 0 && !rt_[i].locked;
-            rt_[i].power_kw = on ? std::min(topology::kNodes[i].capacity, (d ? 112.0 : 78.0) + rt_[i].extra_load_kw) : 0.0;
-            filt += rt_[i].power_kw;
-        }
-        const double base = (h >= 8.0 && h < 16.0) ? 240.0 : 170.0;
-        campus_load_kw_ = base * (d ? 1.3 : 1.0);
-        const double net = solar - campus_load_kw_ - filt;
-        int active = 0;
-        for (int b = 4; b < 8; ++b) if (rt_[b].state == 0 && !rt_[b].locked) ++active;
-        for (int b = 4; b < 8; ++b) {
-            NodeRuntime& r = rt_[b];
-            double p = (active > 0 && r.state == 0 && !r.locked) ? net / active : 0.0;
-            const double floor = std::max(topology::kNodes[b].min_soc_pct, r.target_soc);
-            r.load_shed = false;
-            if (p < 0.0 && soc_[b - 4] <= floor) { p = 0.0; r.load_shed = true; }   // Edge SIS: never below floor
-            if (p > 0.0 && soc_[b - 4] >= 100.0) p = 0.0;
-            r.power_kw = p;
-            soc_[b - 4] = std::clamp(soc_[b - 4] + p * dt / 3600.0 / topology::kNodes[b].capacity * 100.0, 0.0, 100.0);
-        }
-    }
-
-    Telemetry sample(int id, std::mt19937_64& rng) {
-        advance();
-        std::normal_distribution<double> n01(0.0, 1.0);
-        std::lock_guard<std::mutex> lk(mu_);
-        NodeRuntime& r = rt_[id];
-        r.temp_drift = std::clamp(r.temp_drift + 0.02 * n01(rng), -1.5, 1.5);
-        Telemetry t;
-        const auto& spec = topology::kNodes[id];
-        if (spec.sector == topology::Sector::SOLAR_BANK) {
-            const double g = irradiance_ * (1.0 + 0.004 * n01(rng));
-            t.voltage_v = (r.state == 0 ? 612.0 : 0.0) + 0.3 * n01(rng);
-            t.current_a = r.state == 0 ? r.power_kw * 1000.0 / std::max(1.0, t.voltage_v) : 0.0;
-            t.temp_c = 34.0 + 0.022 * g + r.temp_drift + 0.12 * n01(rng);
-            t.irradiance_wm2 = std::max(0.0, g);
-        } else if (spec.sector == topology::Sector::BATTERY_VAULT) {
-            const double soc = soc_[id - 4];
-            t.voltage_v = 716.0 + 0.9 * soc + 0.25 * n01(rng);
-            t.current_a = r.power_kw * 1000.0 / t.voltage_v;
-            t.temp_c = 29.0 + std::fabs(r.power_kw) * 0.03 + r.temp_drift + 0.12 * n01(rng);
-            t.soc_pct = soc;
-        } else {
-            t.voltage_v = 400.0 + 0.3 * n01(rng);
-            t.current_a = r.power_kw * 1000.0 / (std::sqrt(3.0) * t.voltage_v);
-            t.temp_c = 31.0 + r.power_kw * 0.05 + r.temp_drift + 0.12 * n01(rng);
-            t.pm25_ugm3 = (dust.load() ? 218.0 : 24.0) + 0.4 * n01(rng);
-            t.tds_ppm = 152.0 + 0.5 * n01(rng);
-        }
-        if (fuzz_node.load() == id) {   // compromised sensor: values no physical process produces
-            std::uniform_real_distribution<double> wild(-40.0, 120.0);
-            t.temp_c = wild(rng);
-            t.current_a = wild(rng) * 5.0;
-        }
-        r.last_temp_c = t.temp_c;
-        return t;
-    }
-
-    bool is_critical(int id, const Telemetry& t) {
-        std::lock_guard<std::mutex> lk(mu_);
-        const auto& s = topology::kNodes[id];
-        if (t.temp_c >= s.max_temp_c) return true;
-        if (s.sector == topology::Sector::BATTERY_VAULT && (t.soc_pct <= s.min_soc_pct || rt_[id].load_shed)) return true;
-        if (s.sector == topology::Sector::FILTRATION_BAY && (t.pm25_ugm3 > s.max_pm25_ugm3 || t.tds_ppm > s.max_tds_ppm)) return true;
-        return false;
-    }
-
-    SisVerdict evaluate(const DownlinkCommand& cmd) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (cmd.target_node > MAX_NODE_ID) return evaluate_edge_sis(cmd, false, false, 25.0);
-        const NodeRuntime& r = rt_[cmd.target_node];
-        return evaluate_edge_sis(cmd, r.locked, r.maintenance, r.last_temp_c);
-    }
-
-    void apply(const DownlinkCommand& cmd) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (cmd.target_node > MAX_NODE_ID) return;
-        NodeRuntime& r = rt_[cmd.target_node];
-        if (cmd.opcode == OP_SET_STATE) {
-            r.state = static_cast<uint8_t>(std::min<uint16_t>(cmd.arg_x10, 3));
-            r.maintenance = r.state == 2;
-            r.locked = r.maintenance;   // entering MAINTENANCE applies LOTO; leaving it needs a physical key
-        } else if (cmd.opcode == OP_SET_TARGET_SOC) {
-            r.target_soc = cmd.arg_x10 / 10.0;
-        } else if (cmd.opcode == OP_ALLOCATE_LOAD) {
-            r.extra_load_kw = std::min(cmd.arg_x10 / 10.0, topology::kNodes[cmd.target_node].capacity);
-        }
-    }
-
-    double soc(int b) { std::lock_guard<std::mutex> lk(mu_); return soc_[b]; }
-    double campus_load() { std::lock_guard<std::mutex> lk(mu_); return campus_load_kw_; }
-    double solar_total() {
-        std::lock_guard<std::mutex> lk(mu_);
-        double s = 0.0;
-        for (int i = 0; i < 4; ++i) s += rt_[i].power_kw;
-        return s;
-    }
-
-private:
-    double sim_hour_;
-    Clock::time_point t0_, last_;
-    std::mutex mu_;
-    std::array<NodeRuntime, 12> rt_{};
-    double soc_[4] = {};
-    double irradiance_ = 0.0;
-    double campus_load_kw_ = 0.0;
-};
-
 // ---------------------------------------------------------------------------------------------
 // Daemon
 // ---------------------------------------------------------------------------------------------
 struct Stats {
     std::atomic<uint64_t> sent{0}, compressed{0}, critical{0}, bits_flipped{0}, payload_bytes{0};
     std::atomic<uint64_t> dl_rx{0}, dl_rejected{0}, dl_replay{0}, acks{0}, sis_rejects{0}, flood_sent{0}, diag_sent{0};
+    std::atomic<uint64_t> bus_errors{0};
 };
 
 class Daemon {
 public:
     Daemon(const Options& o, uint16_t epoch)
-        : opt_(o), epoch_(epoch), plant_(o.sim_hour), gw_(net::resolve(o.gateway, o.port)) {
+        : opt_(o), epoch_(epoch), gw_(net::resolve(o.gateway, o.port)) {
+        build_plant();
         ber_bits_.store(static_cast<uint64_t>(std::llround(o.ber * 1e6)));
         for (auto& s : seq_) s.store(0);
     }
 
     void run() {
+        logf("%s", "plant bus: " + plant_->name());
         logf("%s", "EcoGrid Sentinel v2.1 RTU daemon: 12 nodes -> " + gw_.to_string() + ", downlink UDP " +
              std::to_string(opt_.listen) + ", boot_epoch " + std::to_string(epoch_) + ", " +
              std::to_string(opt_.rate_hz) + " Hz/node, BER " + std::to_string(ber()));
@@ -391,7 +276,11 @@ public:
 private:
     const Options opt_;
     const uint16_t epoch_;
-    Plant plant_;
+    // plant I/O: owned pieces, then the bus that uses them
+    std::unique_ptr<SimPlantBus> loopback_plant_;
+    std::unique_ptr<modbus::ISerialPort> serial_;
+    std::unique_ptr<gpio::IGpio> gpio_;
+    std::unique_ptr<IPlantBus> plant_;
     net::Endpoint gw_;
     Stats st_;
     std::array<std::atomic<uint32_t>, 12> seq_;
@@ -402,6 +291,34 @@ private:
     std::vector<Wire84> capture_;   // recent clean frames, replayed by the flood generator
 
     double ber() const { return ber_bits_.load() / 1e6; }
+
+    void build_plant() {
+        if (opt_.plant == "sim") {
+            plant_ = std::make_unique<SimPlantBus>(opt_.sim_hour);
+            return;
+        }
+        if (opt_.plant == "modbus-loopback") {
+            loopback_plant_ = std::make_unique<SimPlantBus>(opt_.sim_hour);
+            serial_ = std::make_unique<ModbusSlaveSim>(*loopback_plant_, opt_.seed ? opt_.seed : 5);
+            gpio_ = std::make_unique<gpio::FakeGpio>();
+        } else {
+#ifdef _WIN32
+            serial_ = std::make_unique<modbus::Win32SerialPort>(opt_.serial, opt_.baud);
+#else
+            serial_ = std::make_unique<modbus::PosixSerialPort>(opt_.serial, opt_.baud);
+#endif
+            if (!opt_.gpio_chip.empty()) {
+#if defined(ECOGRID_HAVE_GPIO_V2)
+                gpio_ = std::make_unique<gpio::GpioChipV2>(opt_.gpio_chip);
+#else
+                throw std::runtime_error("--gpio-chip needs Linux with the GPIO character device (uAPI v2)");
+#endif
+            } else if (!opt_.loto_lines.empty() || !opt_.relay_lines.empty()) {
+                throw std::runtime_error("--loto/--relay need --gpio-chip");
+            }
+        }
+        plant_ = std::make_unique<HardwarePlantBus>(*serial_, gpio_.get(), opt_.loto_lines, opt_.relay_lines);
+    }
 
     static int64_t mono_ms() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
@@ -454,14 +371,16 @@ private:
         while (!g_stop) {
             std::this_thread::sleep_until(next);
             next += std::chrono::duration_cast<Clock::duration>(period);
-            const Telemetry t = plant_.sample(id, rng);
+            const std::optional<Telemetry> reading = plant_->sample(id, rng);
+            if (!reading) { ++st_.bus_errors; continue; }   // device silent: skip the slot, never invent a value
+            const Telemetry& t = *reading;
             const Fields fields = quantize(sector, t);
             const uint32_t seq = seq_[id].fetch_add(1);
             const bool ref_ok = have_ref && ref_seq == seq - (seq % KEYFRAME_INTERVAL);
             const Payload p = choose_payload_v21(profile_codebook(sector), fields, seq, ref_ok ? &ref : nullptr);
             if (seq % KEYFRAME_INTERVAL == 0) { ref = fields; ref_seq = seq; have_ref = true; }
             uint8_t flags = p.compressed ? FLAG_COMPRESSED : 0;
-            if (plant_.is_critical(id, t)) { flags |= FLAG_CRITICAL; ++st_.critical; }
+            if (plant_->is_critical(id, t)) { flags |= FLAG_CRITICAL; ++st_.critical; }
             if (p.compressed) ++st_.compressed;
             st_.payload_bytes += p.len;
             send_frame(sock, static_cast<uint8_t>(id), seq, p.bytes.data(), p.len, flags, rng, true, p.codebook_id);
@@ -504,7 +423,7 @@ private:
                 continue;
             }
             const DownlinkCommand cmd = DownlinkCommand::parse(f.payload.data());
-            const SisVerdict v = plant_.evaluate(cmd);
+            const SisVerdict v = plant_->evaluate(cmd);
             if (v == SisVerdict::APPROVED) apply_command(cmd);
             else ++st_.sis_rejects;
             logf("%s", "CMD op=0x" + hex8(cmd.opcode) + " target=" + target_name(cmd.target_node) + " arg=" +
@@ -527,8 +446,9 @@ private:
     void apply_command(const DownlinkCommand& cmd) {
         switch (cmd.opcode) {
             case OP_CHAOS_DUST:
-                plant_.dust = cmd.arg_x10 != 0;
-                logf("%s", plant_.dust ? "CHAOS #1 dust storm ON" : "CHAOS #1 dust storm OFF");
+                plant_->set_dust(cmd.arg_x10 != 0);
+                logf("%s", !plant_->supports_chaos() ? "CHAOS #1 ignored: hardware plant (simulation only)"
+                           : plant_->dust() ? "CHAOS #1 dust storm ON" : "CHAOS #1 dust storm OFF");
                 break;
             case OP_CHAOS_BER:
                 ber_bits_.store(static_cast<uint64_t>(std::min<uint16_t>(cmd.arg_x10, 500)) * 100ull);   // 1e-4 -> 1e-6 units
@@ -536,12 +456,15 @@ private:
                 break;
             case OP_CHAOS_FLOOD:
                 flood_until_ms_.store(cmd.arg_x10 == 0 ? 0 : mono_ms() + static_cast<int64_t>(cmd.arg_x10) * 1000);
-                plant_.fuzz_node = cmd.arg_x10 == 0 ? -1 : 2;   // S3 also starts emitting fuzzed values
+                plant_->set_fuzz_node(cmd.arg_x10 == 0 ? -1 : 2);   // S3 also starts emitting fuzzed values
                 logf("%s", cmd.arg_x10 ? "CHAOS #3 10k msg/s flood ON (" + std::to_string(cmd.arg_x10) + " s), S3 fuzzing"
                                        : std::string("CHAOS #3 flood OFF"));
                 break;
             default:
-                plant_.apply(cmd);
+                if (!plant_->apply(cmd)) {
+                    ++st_.bus_errors;
+                    logf("%s", "actuation not confirmed by the field device (op 0x" + hex8(cmd.opcode) + ")");
+                }
         }
     }
 
@@ -553,7 +476,7 @@ private:
             if (until == 0 || mono_ms() >= until) {
                 if (until != 0 && mono_ms() >= until) {
                     flood_until_ms_.store(0);
-                    plant_.fuzz_node = -1;
+                    plant_->set_fuzz_node(-1);
                     logf("%s", "CHAOS #3 flood finished");
                 }
                 rogue.reset();
@@ -594,14 +517,14 @@ private:
         char line[512];
         std::snprintf(line, sizeof(line),
                       "sent=%llu compressed=%.1f%% avg_payload=%.2fB critical=%llu flipped_bits=%llu | downlink rx=%llu rej=%llu "
-                      "replay=%llu acks=%llu sis_rejects=%llu | flood_sent=%llu | solar=%.0fkW load=%.0fkW soc=[%.1f %.1f %.1f %.1f] dust=%d ber=%.4f",
+                      "replay=%llu acks=%llu sis_rejects=%llu | flood_sent=%llu bus_errors=%llu | solar=%.0fkW load=%.0fkW soc=[%.1f %.1f %.1f %.1f] dust=%d ber=%.4f",
                       (unsigned long long)sent, sent ? 100.0 * st_.compressed.load() / sent : 0.0,
                       sent ? double(st_.payload_bytes.load()) / sent : 0.0, (unsigned long long)st_.critical.load(),
                       (unsigned long long)st_.bits_flipped.load(), (unsigned long long)st_.dl_rx.load(),
                       (unsigned long long)st_.dl_rejected.load(), (unsigned long long)st_.dl_replay.load(),
                       (unsigned long long)st_.acks.load(), (unsigned long long)st_.sis_rejects.load(),
-                      (unsigned long long)st_.flood_sent.load(), plant_.solar_total(), plant_.campus_load(),
-                      plant_.soc(0), plant_.soc(1), plant_.soc(2), plant_.soc(3), plant_.dust.load() ? 1 : 0, ber());
+                      (unsigned long long)st_.flood_sent.load(), (unsigned long long)st_.bus_errors.load(), plant_->solar_total(), plant_->campus_load(),
+                      plant_->soc(0), plant_->soc(1), plant_->soc(2), plant_->soc(3), plant_->dust() ? 1 : 0, ber());
         logf("%s", line);
     }
 };
@@ -758,6 +681,88 @@ int self_test() {
         fs::remove_all(dir);
     } catch (const std::exception& e) {
         check(false, std::string("downlink replay self-test threw: ") + e.what());
+    }
+
+    // ---- v2.1 IPlantBus: SimPlantBus vs HardwarePlantBus over a simulated RS-485 Modbus RTU bus
+    {
+        const uint8_t ex[] = {0x01, 0x03, 0x00, 0x00, 0x00, 0x0A};
+        const uint16_t c = modbus::crc16(ex, sizeof(ex));
+        check((c & 0xFF) == 0xC5 && (c >> 8) == 0xCD, "Modbus CRC-16 of 01 03 00 00 00 0A = C5 CD (spec example)");
+        check(modbus::t35_us(9600) == 4010 && modbus::t35_us(115200) == 1750, "3.5-character silence: 4.01 ms @9600, 1.75 ms fixed above 19,200");
+
+        SimPlantBus field(12.0);                                   // the "real" plant behind the RS-485 bus
+        ModbusSlaveSim bus(field, 9);
+        gpio::FakeGpio io;
+        HardwarePlantBus hw(bus, &io, {{8, 17}, {9, 27}}, {{8, 22}});   // F1 key on line 17, F2 on 27, F1 relay on 22
+        std::mt19937_64 rng(3);
+        bool all = true, sane = true;
+        for (int id = 0; id < 12; ++id) {
+            const auto t = hw.sample(id, rng);
+            all = all && t.has_value();
+            if (!t) continue;
+            const auto sec = topology::kNodes[id].sector;
+            if (sec == topology::Sector::SOLAR_BANK) sane = sane && t->irradiance_wm2 > 900 && std::fabs(t->voltage_v - 612.0) < 3.0;
+            if (sec == topology::Sector::BATTERY_VAULT) sane = sane && t->soc_pct > 20.0 && t->soc_pct <= 100.0;
+            if (sec == topology::Sector::FILTRATION_BAY) sane = sane && std::fabs(t->tds_ppm - 152.0) < 4.0 && t->pm25_ugm3 > 20.0;
+        }
+        check(all && sane, "HardwarePlantBus: 12 Modbus 0x04 scans decode to physical values (irradiance, SoC, TDS, PM2.5)");
+        check(hw.master().crc_errors() == 0 && hw.master().timeouts() == 0, "clean bus: 0 CRC errors, 0 timeouts");
+
+        bus.corrupt_next(1);
+        const auto r1 = hw.sample(0, rng);
+        check(r1.has_value() && hw.master().crc_errors() == 1 && hw.master().retries() == 1, "corrupted reply CRC -> retried once and recovered");
+        bus.set_offline(5, true);
+        const auto r2 = hw.sample(5, rng);
+        check(!r2.has_value() && hw.master().timeouts() == 3 && hw.bus_errors() == 1,
+              "silent slave B2 -> 3 timeouts (1 + 2 retries), no value invented");
+        bus.set_offline(5, false);
+        modbus::Master raw(bus);
+        const auto r3 = raw.read_input_registers(1, 0x0010, 2);
+        check(!r3.ok && r3.exception == modbus::EX_ILLEGAL_ADDRESS && raw.retries() == 0, "out-of-map register -> exception 0x02, not retried");
+
+        // actuation through the bus: F1 +30 kW reservation shows up in its next current reading
+        const auto before = hw.sample(8, rng);
+        DownlinkCommand load{};
+        load.opcode = OP_ALLOCATE_LOAD; load.target_node = 8; load.arg_x10 = 300; load.operator_role = ROLE_OPERATOR;
+        const SisVerdict vl = hw.evaluate(load);
+        const bool applied = vl == SisVerdict::APPROVED && hw.apply(load);
+        const auto after = hw.sample(8, rng);
+        check(applied && before && after && after->current_a > before->current_a + 30.0,
+              "F1 +30 kW via 0x06 write -> current " + std::to_string(before ? before->current_a : 0) + " -> " +
+              std::to_string(after ? after->current_a : 0) + " A");
+
+        // Edge SIS on the hardware bus: LOTO key switch, fail-safe GPIO, stale readings, F2 maintenance
+        DownlinkCommand f2 = load; f2.target_node = 9;
+        check(hw.evaluate(f2) == SisVerdict::REJECT_MAINTENANCE_LOTO, "hardware bus: F2 (MAINTENANCE) actuation rejected");
+        io.set(17, true);
+        check(hw.evaluate(load) == SisVerdict::REJECT_MAINTENANCE_LOTO, "F1 LOTO key switch turned -> actuation rejected");
+        io.set(17, false);
+        io.fail(17, true);
+        check(hw.evaluate(load) == SisVerdict::REJECT_MAINTENANCE_LOTO && hw.loto_read_failures() >= 1,
+              "F1 key-switch line unreadable -> treated as LOCKED (fail-safe)");
+        io.fail(17, false);
+        check(hw.evaluate(load) == SisVerdict::APPROVED, "F1 key released + fresh reading -> approved");
+        HardwarePlantBus blind(bus, &io);
+        check(blind.evaluate(load) == SisVerdict::REJECT_THERMAL_OVERLOAD, "node never read -> blind SIS assumes trip temperature, rejects");
+        DownlinkCommand maint = load; maint.opcode = OP_SET_STATE; maint.arg_x10 = 2;
+        const bool m_ok = hw.evaluate(maint) == SisVerdict::APPROVED && hw.apply(maint);
+        check(m_ok && io.level(22) && hw.evaluate(load) == SisVerdict::REJECT_MAINTENANCE_LOTO,
+              "F1 -> MAINTENANCE: interlock relay energised first, further actuation rejected");
+
+        // parity: the SIS verdicts of the simulated and hardware buses agree on the canonical cases
+        SimPlantBus sim(12.0);
+        HardwarePlantBus hw2(bus, nullptr);
+        for (int id = 0; id < 12; ++id) { sim.sample(id, rng); hw2.sample(id, rng); }
+        bool parity = true;
+        const DownlinkCommand cases[] = {
+            {OP_SET_TARGET_SOC, 4, 150, ROLE_OPERATOR}, {OP_SET_TARGET_SOC, 4, 250, ROLE_OPERATOR},
+            {OP_ALLOCATE_LOAD, 9, 100, ROLE_OPERATOR}, {OP_ALLOCATE_LOAD, 10, 100, ROLE_VIEWER},
+            {OP_CHAOS_DUST, 0xFF, 1, ROLE_OPERATOR}, {OP_CHAOS_DUST, 0xFF, 1, ROLE_ADMIN}};
+        for (const auto& c2 : cases) parity = parity && sim.evaluate(c2) == hw2.evaluate(c2);
+        check(parity, "SimPlantBus and HardwarePlantBus give identical Edge SIS verdicts on 6 canonical commands");
+        std::printf("  modbus: %llu transactions, %llu CRC errors, %llu timeouts, %llu exceptions, %llu slave requests\n",
+                    (unsigned long long)hw.master().transactions(), (unsigned long long)hw.master().crc_errors(),
+                    (unsigned long long)hw.master().timeouts(), (unsigned long long)raw.exceptions(), (unsigned long long)bus.requests());
     }
 
     std::printf("%s (%d failure%s)\n", failures == 0 ? "SELF-TEST PASS" : "SELF-TEST FAIL", failures, failures == 1 ? "" : "s");
