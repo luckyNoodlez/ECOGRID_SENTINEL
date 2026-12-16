@@ -96,9 +96,34 @@ CREATE TABLE IF NOT EXISTS safety_limits (
 -- T-SQL: reading_id BIGINT IDENTITY(1,1);
 --        UNIQUE (node_id, boot_epoch, seq_nonce) WITH (IGNORE_DUP_KEY = ON) gives the same idempotency.
 --        Battery current is signed: + charging, - discharging.
+--
+-- v2.1: PARTITION BY RANGE (rtu_ts), one partition per UTC day (~4 M rows/day at 48 frames/s), plus a
+-- DEFAULT partition that catches frames from a skewed RTU clock. Day partitions are created ahead by
+-- ensure_telemetry_partitions() and retired by prune_telemetry_partitions(), which first rolls each day up
+-- into telemetry_hourly - so retention is DROP TABLE (instant, no VACUUM debt) instead of a giant DELETE.
+-- A unique constraint on a partitioned table must contain the partition key, so the idempotency key becomes
+-- (node_id, boot_epoch, seq_nonce, rtu_ts). That is the same key: rtu_ts is the frame's authenticated
+-- unix_ts, so a replayed frame always carries the same rtu_ts and still lands as ON CONFLICT DO NOTHING.
+-- A second frame with the same (node, epoch, seq) but another timestamp cannot exist without the RTU's key
+-- (unix_ts is in the GCM AAD and IV) and is stopped by the gateway's anti-replay window before the database.
+-- T-SQL: PARTITION FUNCTION pf_day (DATETIMEOFFSET) AS RANGE RIGHT FOR VALUES (...) + PARTITION SCHEME;
+--        retention with ALTER TABLE ... SWITCH PARTITION n TO staging, then TRUNCATE staging.
 -- -----------------------------------------------------------------------------------------------------
+DO $$
+BEGIN
+    -- migrate a v2.0 (unpartitioned) table in place: rename, recreate below, copy rows back, drop
+    IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+               WHERE n.nspname = 'public' AND c.relname = 'telemetry_readings' AND c.relkind = 'r') THEN
+        ALTER TABLE telemetry_readings RENAME TO telemetry_readings_v20;
+        ALTER TABLE telemetry_readings_v20 RENAME CONSTRAINT uq_telemetry_frame TO uq_telemetry_frame_v20;
+        ALTER INDEX IF EXISTS ix_telemetry_node_time RENAME TO ix_telemetry_node_time_v20;
+        ALTER INDEX IF EXISTS ix_telemetry_critical RENAME TO ix_telemetry_critical_v20;
+    END IF;
+END $$;
+
+CREATE SEQUENCE IF NOT EXISTS telemetry_reading_seq;
 CREATE TABLE IF NOT EXISTS telemetry_readings (
-    reading_id      BIGINT        GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    reading_id      BIGINT        NOT NULL DEFAULT nextval('telemetry_reading_seq'),
     node_id         SMALLINT      NOT NULL REFERENCES nodes (node_id),
     boot_epoch      INTEGER       NOT NULL CHECK (boot_epoch BETWEEN 0 AND 65535),
     seq_nonce       BIGINT        NOT NULL CHECK (seq_nonce BETWEEN 0 AND 4294967295),
@@ -118,10 +143,47 @@ CREATE TABLE IF NOT EXISTS telemetry_readings (
     fec_repairs     SMALLINT      NOT NULL DEFAULT 0 CHECK (fec_repairs BETWEEN 0 AND 96),
     entropy_h_mm    NUMERIC(6,4),
     ingest_source   VARCHAR(10)   NOT NULL DEFAULT 'LIVE' CHECK (ingest_source IN ('LIVE', 'WAL_REPLAY')),
-    CONSTRAINT uq_telemetry_frame UNIQUE (node_id, boot_epoch, seq_nonce)
-);
+    CONSTRAINT pk_telemetry PRIMARY KEY (reading_id, rtu_ts),
+    CONSTRAINT uq_telemetry_frame UNIQUE (node_id, boot_epoch, seq_nonce, rtu_ts)
+) PARTITION BY RANGE (rtu_ts);
+ALTER SEQUENCE telemetry_reading_seq OWNED BY telemetry_readings.reading_id;
+CREATE TABLE IF NOT EXISTS telemetry_readings_default PARTITION OF telemetry_readings DEFAULT;
 CREATE INDEX IF NOT EXISTS ix_telemetry_node_time ON telemetry_readings (node_id, rtu_ts DESC);
 CREATE INDEX IF NOT EXISTS ix_telemetry_critical ON telemetry_readings (rtu_ts DESC) WHERE is_critical;
+
+DO $$
+BEGIN
+    IF to_regclass('public.telemetry_readings_v20') IS NOT NULL THEN
+        INSERT INTO telemetry_readings (reading_id, node_id, boot_epoch, seq_nonce, rtu_ts, received_at, voltage_v,
+                                        current_a, temp_c, irradiance_wm2, soc_pct, pm25_ugm3, tds_ppm, power_kw,
+                                        frame_flags, is_critical, compressed, fec_repairs, entropy_h_mm, ingest_source)
+        SELECT reading_id, node_id, boot_epoch, seq_nonce, rtu_ts, received_at, voltage_v, current_a, temp_c,
+               irradiance_wm2, soc_pct, pm25_ugm3, tds_ppm, power_kw, frame_flags, is_critical, compressed,
+               fec_repairs, entropy_h_mm, ingest_source
+        FROM telemetry_readings_v20
+        ON CONFLICT DO NOTHING;
+        PERFORM setval('telemetry_reading_seq', GREATEST((SELECT max(reading_id) FROM telemetry_readings), 1));
+        DROP TABLE telemetry_readings_v20 CASCADE;   -- the NOC views on it are recreated by 02_procs_triggers.sql
+    END IF;
+END $$;
+
+-- Long-term history kept after a day partition is retired: one row per node per hour (3NF: every column
+-- depends on (node_id, hour_start)). energy_kwh integrates power over the frames actually received.
+CREATE TABLE IF NOT EXISTS telemetry_hourly (
+    node_id        SMALLINT      NOT NULL REFERENCES nodes (node_id),
+    hour_start     TIMESTAMPTZ   NOT NULL,
+    frames         INTEGER       NOT NULL CHECK (frames > 0),
+    critical_frames INTEGER      NOT NULL DEFAULT 0,
+    avg_power_kw   NUMERIC(10,3) NOT NULL,
+    max_power_kw   NUMERIC(10,3) NOT NULL,
+    min_temp_c     NUMERIC(5,1)  NOT NULL,
+    max_temp_c     NUMERIC(5,1)  NOT NULL,
+    avg_soc_pct    NUMERIC(5,1),
+    max_pm25_ugm3  NUMERIC(6,1),
+    energy_kwh     NUMERIC(12,3) NOT NULL,
+    rolled_up_at   TIMESTAMPTZ   NOT NULL DEFAULT now(),
+    PRIMARY KEY (node_id, hour_start)
+);
 
 -- -----------------------------------------------------------------------------------------------------
 -- Reservations made from the NOC reservation form (reserve.html). requester_id / e-mail formats are the

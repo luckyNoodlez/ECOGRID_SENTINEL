@@ -154,5 +154,100 @@ BEGIN
     RAISE NOTICE 'PASS T14 NOC read models (v_node_status, v_security_summary_24h, v_ingest_quality)';
 END $$;
 
+-- ---------------------------------------------------------------------------------- v2.1 partitioning
+DO $$
+DECLARE r RECORD; v_today DATE := (now() AT TIME ZONE 'UTC')::date;
+BEGIN
+    SELECT p.partstrat, a.attname INTO r
+    FROM pg_partitioned_table p JOIN pg_attribute a ON a.attrelid = p.partrelid AND a.attnum = p.partattrs[0]
+    WHERE p.partrelid = 'telemetry_readings'::regclass;
+    ASSERT r.partstrat = 'r' AND r.attname = 'rtu_ts', 'telemetry_readings is PARTITION BY RANGE (rtu_ts)';
+    ASSERT to_regclass('telemetry_readings_default') IS NOT NULL, 'DEFAULT partition exists';
+    ASSERT to_regclass(telemetry_partition_name(v_today)) IS NOT NULL
+       AND to_regclass(telemetry_partition_name(v_today + 6)) IS NOT NULL, 'installer created yesterday .. today+6';
+    ASSERT ensure_telemetry_partitions() = 0, 'ensure_telemetry_partitions() is idempotent';
+    RAISE NOTICE 'PASS T15 telemetry_readings PARTITION BY RANGE (rtu_ts): daily partitions + DEFAULT, ensure() idempotent';
+END $$;
+
+DO $$
+DECLARE r RECORD; v_now BIGINT := extract(epoch FROM now())::bigint; b JSONB;
+BEGIN
+    b := jsonb_build_array(
+        jsonb_build_object('node_id',1,'boot_epoch',9,'seq_nonce',1,'unix_ts',v_now,'v_x10',6120,'a_x10',1500,'t_x10',450,'aux1',900,'aux2',0),
+        jsonb_build_object('node_id',1,'boot_epoch',9,'seq_nonce',2,'unix_ts',v_now - 86400,'v_x10',6120,'a_x10',1500,'t_x10',450,'aux1',900,'aux2',0));
+    SELECT * INTO r FROM ingest_telemetry_batch(b);
+    ASSERT r.inserted = 2, format('2 rows across 2 day partitions, got %s', r);
+    SELECT * INTO r FROM ingest_telemetry_batch(b);
+    ASSERT r.inserted = 0 AND r.duplicates = 2, format('idempotency survives partitioning, got %s', r);
+    ASSERT (SELECT tableoid::regclass::text FROM telemetry_readings WHERE boot_epoch = 9 AND seq_nonce = 1)
+           = telemetry_partition_name((now() AT TIME ZONE 'UTC')::date), 'today''s frame routed to today''s partition';
+    ASSERT (SELECT tableoid::regclass::text FROM telemetry_readings WHERE boot_epoch = 9 AND seq_nonce = 2)
+           = telemetry_partition_name((now() AT TIME ZONE 'UTC')::date - 1), 'yesterday''s frame routed to yesterday''s partition';
+    RAISE NOTICE 'PASS T16 frames routed by rtu_ts to their day partition; replay still a no-op across partitions';
+END $$;
+
+DO $$
+DECLARE v_day DATE := (now() AT TIME ZONE 'UTC')::date + 30; v_ts BIGINT;
+BEGIN
+    v_ts := extract(epoch FROM (v_day::timestamp AT TIME ZONE 'UTC') + INTERVAL '6 hours')::bigint;
+    PERFORM ingest_telemetry_batch(jsonb_build_array(jsonb_build_object('node_id',2,'boot_epoch',9,'seq_nonce',3,
+        'unix_ts',v_ts,'v_x10',6120,'a_x10',1500,'t_x10',450,'aux1',900,'aux2',0)));
+    ASSERT (SELECT tableoid::regclass::text FROM telemetry_readings WHERE boot_epoch = 9 AND seq_nonce = 3)
+           = 'telemetry_readings_default', 'skewed-clock frame (+30 days) lands in DEFAULT';
+    ASSERT ensure_telemetry_partitions(v_day, 0) = 1, 'partition for that day created';
+    ASSERT (SELECT tableoid::regclass::text FROM telemetry_readings WHERE boot_epoch = 9 AND seq_nonce = 3)
+           = telemetry_partition_name(v_day), 'row moved out of DEFAULT into the new partition';
+    ASSERT (SELECT count(*) FROM telemetry_readings_default WHERE boot_epoch = 9) = 0, 'DEFAULT emptied for that range';
+    RAISE NOTICE 'PASS T17 DEFAULT partition catches clock skew; ensure() moves its rows into the new day partition';
+END $$;
+
+DO $$
+DECLARE r RECORD; v_old DATE := (now() AT TIME ZONE 'UTC')::date - 100; v_base BIGINT; b JSONB := '[]'; i INT;
+BEGIN
+    PERFORM ensure_telemetry_partitions(v_old, 0);
+    v_base := extract(epoch FROM (v_old::timestamp AT TIME ZONE 'UTC') + INTERVAL '10 hours')::bigint;
+    FOR i IN 0..120 LOOP     -- S2 at 108 kW (612 V x 176.5 A) every 30 s from 10:00 to 11:00 inclusive
+        b := b || jsonb_build_object('node_id',1,'boot_epoch',9,'seq_nonce',1000 + i,'unix_ts',v_base + i * 30,
+                                     'v_x10',6120,'a_x10',1765,'t_x10',400 + (i % 10),'aux1',950,'aux2',0);
+    END LOOP;
+    PERFORM ingest_telemetry_batch(b);
+    SELECT * INTO r FROM prune_telemetry_partitions(90, TRUE) WHERE day = v_old;
+    ASSERT r.action = 'WOULD_DROP' AND r.row_count = 121, format('dry run reports, changes nothing: %s', r);
+    ASSERT to_regclass(telemetry_partition_name(v_old)) IS NOT NULL, 'dry run kept the partition';
+    SELECT * INTO r FROM prune_telemetry_partitions(90) WHERE day = v_old;
+    ASSERT r.action = 'ROLLED_UP_AND_DROPPED' AND r.row_count = 121 AND r.hours_rolled_up = 2, format('pruned %s', r);
+    ASSERT to_regclass(telemetry_partition_name(v_old)) IS NULL, 'partition older than 90 days dropped';
+    ASSERT to_regclass(telemetry_partition_name((now() AT TIME ZONE 'UTC')::date - 1)) IS NOT NULL, 'recent days untouched';
+    SELECT * INTO r FROM telemetry_hourly WHERE node_id = 1 AND hour_start = (v_old::timestamp AT TIME ZONE 'UTC') + INTERVAL '10 hours';
+    ASSERT r.frames = 120 AND r.avg_power_kw = 108.018 AND r.min_temp_c = 40.0 AND r.max_temp_c = 40.9,
+           format('hourly roll-up of 10:00-11:00: %s', r);
+    ASSERT r.energy_kwh BETWEEN 107.9 AND 108.1, format('energy = 108 kW x 1 h, got %s', r.energy_kwh);
+    ASSERT EXISTS (SELECT 1 FROM audit_logs WHERE table_name = 'telemetry_readings' AND app_actor = 'retention'
+                   AND row_key ->> 'partition' = telemetry_partition_name(v_old)), 'retention audited';
+    RAISE NOTICE 'PASS T18 retention: 100-day-old partition rolled up to telemetry_hourly (120 frames, 108 kWh) and dropped, audited';
+END $$;
+
+DO $$
+DECLARE v_line TEXT; v_yday TEXT := telemetry_partition_name((now() AT TIME ZONE 'UTC')::date - 1); v_plan TEXT := '';
+BEGIN
+    FOR v_line IN EXECUTE 'EXPLAIN (COSTS OFF) SELECT count(*) FROM telemetry_readings '
+                          'WHERE rtu_ts >= date_trunc(''day'', now() AT TIME ZONE ''UTC'') AT TIME ZONE ''UTC''' LOOP
+        v_plan := v_plan || v_line || E'\n';
+    END LOOP;
+    ASSERT position(v_yday IN v_plan) = 0, 'partition pruning: yesterday''s partition is not scanned: ' || v_plan;
+    ASSERT position('Subplans Removed' IN v_plan) > 0 OR position('telemetry_readings_default' IN v_plan) > 0, v_plan;
+    RAISE NOTICE 'PASS T19 partition pruning: a today-only query never scans older day partitions';
+END $$;
+
+DO $$
+BEGIN
+    ASSERT NOT has_function_privilege('ecogrid_gateway', 'prune_telemetry_partitions(integer, boolean)', 'EXECUTE'),
+           'the gateway role cannot run retention';
+    ASSERT has_function_privilege('ecogrid_gateway', 'ensure_telemetry_partitions(date, integer)', 'EXECUTE'),
+           'the gateway role can create upcoming partitions';
+    RAISE NOTICE 'PASS T20 least privilege: gateway may create partitions, only a DBA may prune';
+END $$;
+
 ROLLBACK;
-\echo 'EcoGrid Sentinel database self-test: 14/14 PASS (transaction rolled back)'
+\echo 'EcoGrid Sentinel database self-test: 20/20 PASS (transaction rolled back)'
+
