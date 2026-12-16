@@ -33,6 +33,7 @@ from typing import Dict, List
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 XML_PATH = os.path.join(ROOT, "5_database-sql-xml", "xml", "campus_microgrid.xml")
 XSD_PATH = os.path.join(ROOT, "5_database-sql-xml", "xml", "microgrid_schema.xsd")
+XSD11_PATH = os.path.join(os.path.dirname(XSD_PATH), "microgrid_schema_v11.xsd")
 NS = {"eg": "urn:ecogrid:sentinel:v2"}
 
 # Fixed, published TEST keys (golden vectors only). Live keys come from ECOGRID_*_KEY_HEX.
@@ -61,7 +62,14 @@ def validate_xsd() -> str:
         errors = list(schema.iter_errors(XML_PATH))
         if errors:
             raise SystemExit("XSD validation FAILED:\n  " + "\n  ".join(str(e.reason or e) for e in errors[:10]))
-        return "xmlschema " + xmlschema.__version__
+        # v2.1: XSD 1.1 co-constraints (xs:assert) layered over the 1.0 schema
+        schema11 = xmlschema.XMLSchema11(XSD11_PATH)
+        errors = list(schema11.iter_errors(XML_PATH))
+        if errors:
+            raise SystemExit("XSD 1.1 assertion FAILED:\n  " + "\n  ".join(
+                (getattr(e.validator, "path", None) or str(e.reason or e))[:300] for e in errors[:10]))
+        n = len(schema11.types["EcoGridTopologyType11"].assertions)
+        return "xmlschema %s, XSD 1.0 + XSD 1.1 (%d assertions)" % (xmlschema.__version__, n)
     except ImportError:
         pass
     try:
