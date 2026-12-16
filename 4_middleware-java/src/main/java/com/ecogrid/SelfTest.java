@@ -323,6 +323,29 @@ final class SelfTest {
         check(g.checkReplay(4, 7, 30) == PreAuthGuard.ReplayVerdict.TOO_OLD, "seq 30 (70 behind) = TOO_OLD");
         check(g.commitReplay(4, 8, 1) == PreAuthGuard.ReplayVerdict.FRESH, "reboot to epoch 8 accepted from seq 1");
         check(g.checkReplay(4, 7, 101) == PreAuthGuard.ReplayVerdict.STALE_EPOCH, "old epoch 7 now STALE_EPOCH");
+        // v2.1 tiers: port rotation is capped per source IP; the per-IP flooder does not drain the global bucket
+        PreAuthGuard t = new PreAuthGuard();
+        long t1 = 5_000_000_000L;
+        int rotated = 0;
+        for (int port = 1; port <= 100; port++) {
+            for (int i = 0; i < 150; i++) if (t.admit("10.6.6.7:" + port, t1)) rotated++;
+        }
+        check(rotated == 1500, "port rotation (100 ports x 150): source-IP bucket admits exactly 1,500 (got " + rotated + ")");
+        check(t.admitTier("10.6.6.7:101", t1) == PreAuthGuard.Tier.SOURCE_IP, "101st port of the same IP dropped at the SOURCE_IP tier");
+        int others = 0;
+        for (int h = 1; h <= 20; h++) if (t.admit("10.0.1." + h + ":40000", t1)) others++;
+        check(others == 20, "20 other source IPs still admitted: the flooder did not drain the global bucket (" + others + "/20)");
+        PreAuthGuard gl = new PreAuthGuard(PreAuthGuard.Limits.defaults());
+        int glOk = 0;
+        for (int h = 0; h < 400; h++) for (int i = 0; i < 10; i++) if (gl.admit("10.9." + (h / 250) + "." + (h % 250) + ":7", t1)) glOk++;
+        check(glOk == 3000 && gl.admitTier("10.9.9.9:7", t1) == PreAuthGuard.Tier.GLOBAL,
+                "400 IPs x 10 msgs: global bucket admits exactly its 3,000 burst, then drops at the GLOBAL tier (" + glOk + ")");
+        check(PreAuthGuard.hostOf("fd00:ec0:1::11:40000").equals("fd00:ec0:1::11") && PreAuthGuard.hostOf("[fd00::1]:5").equals("fd00::1")
+                && PreAuthGuard.hostOf("10.0.1.11:40000").equals("10.0.1.11"), "IPv4 / IPv6 source host extraction");
+        int nodeOk = 0;
+        for (int i = 0; i < 400; i++) if (t.admitNode(3, t1)) nodeOk++;
+        check(nodeOk == 150 && t.admitNode(4, t1), "authenticated per-node bucket: node 3 capped at its 150 burst, node 4 unaffected");
+        System.out.println("    tiers endpoint 100/150 -> source IP 1000/1500 -> global 2000/3000; per-node 100/150 after GCM: OK");
         System.out.println("    token bucket 100/s burst 150, 64-slot window per (node, boot_epoch): OK");
         endSection(name);
     }
@@ -494,6 +517,19 @@ final class SelfTest {
         check(p.process(WireCodec.fecEncode(book1OnMinor1), 84, "10.0.1.23:40000") == IngestPipeline.Outcome.HEADER,
                 "codebook nibble on a minor-1 (v2.0) frame -> header reject");
         check(p.accepted.get() - accBefore == 3, "v2.1 checks: exactly 3 telemetry frames accepted");
+        // v2.1: an authenticated key holder (node S4, fresh seqs) flooding from many source ports is stopped by the
+        // per-node bucket after GCM, before the WAL; other nodes keep flowing
+        SimRtu s4 = new SimRtu(keys.uplink(), 3, 5, 0);
+        long nrl = p.nodeRateLimited.get(), acc4 = p.accepted.get();
+        int floodOk = 0;
+        for (int i = 0; i < 400; i++) {
+            if (p.process(s4.wire(new int[] {6000 + (i % 7), 1500, 400 + (i % 5), 800, 0}, 0), 84, "10.0.1.14:" + (41000 + i))
+                    == IngestPipeline.Outcome.ACCEPTED) floodOk++;
+        }
+        long dropped4 = p.nodeRateLimited.get() - nrl;   // burst 150 + refill at 100/s during the loop's wall time
+        check(dropped4 >= 200 && floodOk >= 150 && floodOk <= 200, "key-holder flood: per-node bucket admits " + floodOk + " of 400, drops "
+                + (p.nodeRateLimited.get() - nrl) + " after GCM");
+        check(p.accepted.get() - acc4 == floodOk, "dropped key-holder frames never reached the DB queue");
         long anomalies = p.anomalies.total.get();
         System.out.printf("    rejected: CRC %d, GCM %d, header %d, replay %d, rate-limited %d, malformed %d; anomalies raised %d%n",
                 p.crcRejected.get(), p.gcmRejected.get(), p.headerRejected.get(), p.replayRejected.get(), p.rateLimited.get(),

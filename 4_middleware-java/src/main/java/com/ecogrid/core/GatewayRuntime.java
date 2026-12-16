@@ -394,6 +394,10 @@ public final class GatewayRuntime implements AutoCloseable {
         pipe.put("rateLimitedPerSec", rateLimitedRate);
         pipe.put("measuredBerPercent", Math.round(measuredBer * 10000.0) / 100.0);
         pipe.put("rateLimited", p.rateLimited.get());
+        pipe.put("rateLimitedEndpoint", p.rateLimitedEndpoint.get());
+        pipe.put("rateLimitedSourceIp", p.rateLimitedSourceIp.get());
+        pipe.put("rateLimitedGlobal", p.rateLimitedGlobal.get());
+        pipe.put("nodeRateLimited", p.nodeRateLimited.get());
         pipe.put("malformedLength", p.malformedLength.get());
         pipe.put("fecFramesRepaired", p.fecFramesRepaired.get());
         pipe.put("fecBitsRepaired", p.fecBitsRepaired.get());

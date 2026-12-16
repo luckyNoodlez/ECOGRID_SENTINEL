@@ -36,6 +36,10 @@ public final class IngestPipeline {
     public final AtomicLong rxBytes = new AtomicLong();
     public final AtomicLong malformedLength = new AtomicLong();
     public final AtomicLong rateLimited = new AtomicLong();
+    public final AtomicLong rateLimitedEndpoint = new AtomicLong();
+    public final AtomicLong rateLimitedSourceIp = new AtomicLong();
+    public final AtomicLong rateLimitedGlobal = new AtomicLong();
+    public final AtomicLong nodeRateLimited = new AtomicLong();
     public final AtomicLong fecFramesRepaired = new AtomicLong();
     public final AtomicLong fecBitsRepaired = new AtomicLong();
     public final AtomicLong crcRejected = new AtomicLong();
@@ -53,7 +57,7 @@ public final class IngestPipeline {
     public final AtomicLong diagMessages = new AtomicLong();
     public final AtomicLong[] codebookFrames = new AtomicLong[WireCodec.numCodebooks()];
 
-    public enum Outcome { ACCEPTED, ACK, DIAG, MALFORMED, RATE_LIMITED, CRC, HEADER, REPLAY, GCM, DECODE }
+    public enum Outcome { ACCEPTED, ACK, DIAG, MALFORMED, RATE_LIMITED, NODE_RATE_LIMITED, CRC, HEADER, REPLAY, GCM, DECODE }
 
     // ------------------------------------------------------------------------------------------ v2.1 diagnostics
     /** Reassembles authenticated 0xDF fragments; incomplete messages expire after 30 s, at most 64 in flight. */
@@ -261,10 +265,17 @@ public final class IngestPipeline {
         rxDatagrams.incrementAndGet();
         rxBytes.addAndGet(len);
         // ---- Stage 1: PRE_AUTH ------------------------------------------------------------------------
-        if (!guard.admit(source, System.nanoTime())) {
+        PreAuthGuard.Tier tier = guard.admitTier(source, System.nanoTime());
+        if (tier != PreAuthGuard.Tier.ADMIT) {
             rateLimited.incrementAndGet();
-            anomalies.raise("PRE_AUTH", "RATE_LIMIT", "WARNING", null, null, null, source, null,
-                    "token bucket 100 msg/s, burst 150 exceeded");
+            PreAuthGuard.Limits l = guard.limits();
+            String detail;
+            switch (tier) {
+                case ENDPOINT -> { rateLimitedEndpoint.incrementAndGet(); detail = String.format("endpoint bucket %.0f msg/s, burst %.0f exceeded", l.endpointRate(), l.endpointBurst()); }
+                case SOURCE_IP -> { rateLimitedSourceIp.incrementAndGet(); detail = String.format("source-IP bucket %.0f msg/s, burst %.0f exceeded (all ports of %s)", l.ipRate(), l.ipBurst(), PreAuthGuard.hostOf(source)); }
+                default -> { rateLimitedGlobal.incrementAndGet(); detail = String.format("global bucket %.0f msg/s, burst %.0f exceeded", l.globalRate(), l.globalBurst()); }
+            }
+            anomalies.raise("PRE_AUTH", "RATE_LIMIT_" + tier.name(), "WARNING", null, null, null, source, null, detail);
             return Outcome.RATE_LIMITED;
         }
         if (len != WireCodec.WIRE_BYTES) {
@@ -302,6 +313,14 @@ public final class IngestPipeline {
         }
         rv = guard.commitReplay(o.nodeId, o.bootEpoch, o.seq);
         if (rv != PreAuthGuard.ReplayVerdict.FRESH) return replay(o, rv, source);
+        if (!guard.admitNode(o.nodeId, System.nanoTime())) {
+            nodeRateLimited.incrementAndGet();
+            PreAuthGuard.Limits l = guard.limits();
+            anomalies.raise("FEC_CRYPTO", "RATE_LIMIT_NODE", "CRITICAL", o.nodeId, o.bootEpoch, o.seq, source, null,
+                    String.format("authenticated frames above %.0f msg/s (burst %.0f): key holder flooding, frames dropped before the WAL",
+                            l.nodeRate(), l.nodeBurst()));
+            return Outcome.NODE_RATE_LIMITED;
+        }
 
         if (o.isCommand()) {
             WireCodec.Ack ack = WireCodec.Ack.parse(o.payload, o.payloadLen);
