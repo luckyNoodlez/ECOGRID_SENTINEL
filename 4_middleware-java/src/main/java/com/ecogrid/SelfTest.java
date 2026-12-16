@@ -87,6 +87,7 @@ final class SelfTest {
             t.multiChannel();
             IngestPipelineFixture fx = t.pipeline(topo, tmp);
             t.resilience(topo, tmp, fx);
+            t.walGroupCommit(tmp);
             t.reservations(topo);
             t.http(topo, tmp, repoRoot);
             t.production(topo, tmp);
@@ -584,6 +585,81 @@ final class SelfTest {
         fx.pipeline = p;
         fx.keys = keys;
         return fx;
+    }
+
+    // ====================================================================================== 5b. WAL group commit (v2.1)
+    private void walGroupCommit(Path tmp) throws Exception {
+        String name = "WAL group commit (64 records or 10 ms)";
+        section(name);
+        Random rnd = new Random(11);
+        java.util.function.Supplier<byte[]> frame = () -> {
+            byte[] f = new byte[48];
+            rnd.nextBytes(f);
+            return f;
+        };
+        // baseline: the v2.0 behaviour, one synchronous append + fsync per spilled frame
+        CircuitBreakerAndWal.DiskWal base = new CircuitBreakerAndWal.DiskWal(tmp.resolve("wal-gc-base"));
+        int nBase = 200;
+        long t0 = System.nanoTime();
+        for (int i = 0; i < nBase; i++) base.append(List.of(frame.get()));
+        double baseMs = (System.nanoTime() - t0) / 1e6;
+        long baseFsyncs = base.fsyncs();
+        base.close();
+
+        CircuitBreakerAndWal.DiskWal wal = new CircuitBreakerAndWal.DiskWal(tmp.resolve("wal-gc"));
+        int n = 5000;
+        List<byte[]> sent = new ArrayList<>(n);
+        t0 = System.nanoTime();
+        for (int i = 0; i < n; i++) {
+            byte[] f = frame.get();
+            sent.add(f);
+            wal.enqueue(f);
+        }
+        double enqueueMs = (System.nanoTime() - t0) / 1e6;
+        long deadline = System.currentTimeMillis() + 3000;
+        while ((wal.staged() > 0 || wal.pending() < n) && System.currentTimeMillis() < deadline) Thread.sleep(1);
+        double groupMs = (System.nanoTime() - t0) / 1e6;
+        check(wal.pending() == n && wal.staged() == 0, n + " staged frames committed by the group committer (" + wal.pending() + ")");
+        double perFsync = (double) n / wal.fsyncs();
+        check(wal.fsyncs() <= n / 8, "group commit: " + wal.fsyncs() + " fsyncs for " + n + " frames ("
+                + String.format("%.1f", perFsync) + " records/fsync; v2.0 baseline 1.0)");
+        check(baseFsyncs == nBase, "baseline per-frame append = 1 fsync per frame (" + baseFsyncs + ")");
+        CircuitBreakerAndWal.DiskWal.ReadBatch rb = wal.read(n + 10);
+        boolean inOrder = rb.frames().size() == n && rb.corrupt() == 0;
+        for (int i = 0; inOrder && i < n; i++) inOrder = java.util.Arrays.equals(rb.frames().get(i), sent.get(i));
+        check(inOrder, "all " + n + " frames read back intact (CRC-32) and in arrival order");
+        System.out.printf("    per-frame fsync: %.3f ms/frame (%d frames, %.0f ms); group commit: %.3f ms/frame "
+                + "(%d frames, %.0f ms incl. drain, enqueue %.1f ms), max group %d, x%.0f fewer fsyncs%n",
+                baseMs / nBase, nBase, baseMs, groupMs / n, n, groupMs, enqueueMs, wal.maxGroup(), perFsync);
+        wal.commit(rb);
+
+        // latency bound: a single overflow frame is durable within the 10 ms window (+ scheduler slack)
+        long before = wal.pending();
+        t0 = System.nanoTime();
+        wal.enqueue(frame.get());
+        while (wal.pending() == before && System.nanoTime() - t0 < 1_000_000_000L) Thread.sleep(0, 200_000);
+        double latMs = (System.nanoTime() - t0) / 1e6;
+        check(wal.pending() == before + 1 && latMs < 60, String.format("lone frame committed by the 10 ms timer after %.1f ms", latMs));
+
+        // ordering: a bulk spill (breaker OPEN) drains the stage first, in one fsync
+        byte[] a = frame.get();
+        byte[] b = frame.get();
+        long fs = wal.fsyncs();
+        wal.enqueue(a);
+        wal.append(List.of(b));
+        CircuitBreakerAndWal.DiskWal.ReadBatch rb2 = wal.read(10);
+        int k = rb2.frames().size();
+        check(k >= 2 && java.util.Arrays.equals(rb2.frames().get(k - 2), a) && java.util.Arrays.equals(rb2.frames().get(k - 1), b)
+                && wal.fsyncs() - fs <= 2, "bulk append commits the staged frame first (order preserved)");
+        wal.commit(rb2);
+
+        // graceful stop: close() commits what is staged; a restart finds it
+        for (int i = 0; i < 5; i++) wal.enqueue(frame.get());
+        wal.close();
+        CircuitBreakerAndWal.DiskWal again = new CircuitBreakerAndWal.DiskWal(tmp.resolve("wal-gc"));
+        check(again.pending() == 5, "close() commits staged frames; restart sees " + again.pending() + " pending");
+        again.close();
+        endSection(name);
     }
 
     // ====================================================================================== 5. resilience

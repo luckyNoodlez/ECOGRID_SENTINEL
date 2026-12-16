@@ -23,9 +23,9 @@ import java.util.zip.CRC32;
  *
  * <pre>
  *  ingest --offer--> [ring 16,384: CRITICAL deque | normal deque] --flusher--> Sink (PostgreSQL)
- *                         |  full, or breaker OPEN                     ^
- *                         v                                            | 30 % of every batch while WAL has data
- *                  [disk WAL: 4B len | 48B frame | 4B CRC-32, fsync] --+
+ *                         |  full (one frame)      | breaker OPEN (bulk)     ^
+ *                         v                        v                         | 30 % of every batch while WAL has data
+ *                  [group-commit stage] --64 rec or 10 ms--> [disk WAL: 4B len | 48B frame | 4B CRC-32, fsync] --+
  *
  *  breaker: CLOSED --5 consecutive failures--> OPEN --5 s cooldown--> HALF_OPEN --probe ok--> CLOSED
  *                                               ^------------------ probe fails ---------------|
@@ -38,6 +38,11 @@ import java.util.zip.CRC32;
  *       and offset write replays a few frames, which the DB's UNIQUE (node_id, boot_epoch, seq_nonce) upsert
  *       absorbs - at-least-once delivery + idempotent sink = exactly-once effect.</li>
  *   <li>A torn record at the WAL tail (power loss mid-write) is detected by length/CRC and truncated on start.</li>
+ *   <li>v2.1 group commit: single-frame overflow spills are staged and written + fsync'd together by a committer
+ *       thread as soon as 64 records are staged or the oldest has waited 10 ms, so a 10,000 msg/s flood costs
+ *       ~100-150 fsyncs/s instead of 10,000. Bulk spills (breaker OPEN, shutdown) drain the stage first and
+ *       commit synchronously in one fsync, preserving arrival order. Exposure on power loss: at most 10 ms of
+ *       overflow frames, which are UDP telemetry the RTU never expected acknowledged.</li>
  *   <li>Drain policy after recovery: 70 % of each batch from the live ring, 30 % from WAL replay, so the NOC
  *       stays real-time while the backlog drains; either side takes the whole batch when the other is empty.</li>
  * </ul>
@@ -125,6 +130,23 @@ public final class CircuitBreakerAndWal implements AutoCloseable {
         private long bytesWritten;
         private long fsyncs;
 
+        // ---- v2.1 group commit (single-frame spills)
+        public static final int GROUP_COMMIT_RECORDS = 64;
+        public static final long GROUP_COMMIT_DELAY_NANOS = 10_000_000L;
+        /** Staging bound: past this the enqueuing thread commits synchronously (backpressure, bounded memory). */
+        public static final int STAGE_LIMIT = 4096;
+        private final Object stageLock = new Object();
+        private final ArrayList<byte[]> staged = new ArrayList<>();
+        private long stagedSinceNanos;
+        private volatile boolean committerRunning = true;
+        private Thread committer;
+        private long groupCommits;
+        private long groupedRecords;
+        private long maxGroup;
+        private long maxCommitLatencyNanos;
+        private long lostRecords;
+        private volatile String lastFailure = "";
+
         public DiskWal(Path dir) throws IOException {
             this.dir = dir;
             Files.createDirectories(dir);
@@ -142,6 +164,78 @@ public final class CircuitBreakerAndWal implements AutoCloseable {
             writer = FileChannel.open(segPath(writeSegment), StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                     StandardOpenOption.APPEND);
             pending = countFrom(committed);
+            committer = new Thread(this::commitLoop, "wal-group-commit");
+            committer.setDaemon(true);
+            committer.start();
+        }
+
+        /** Stages one frame for the next group commit (returns without waiting for the disk). */
+        public void enqueue(byte[] frame48) throws IOException {
+            boolean commitNow;
+            synchronized (stageLock) {
+                if (staged.isEmpty()) stagedSinceNanos = System.nanoTime();
+                staged.add(frame48);
+                commitNow = staged.size() >= STAGE_LIMIT || !committerRunning;
+                if (staged.size() == 1 || staged.size() == GROUP_COMMIT_RECORDS) stageLock.notifyAll();
+            }
+            if (commitNow) flushStaged();
+        }
+
+        /** Commits whatever is staged now (one write + one fsync); returns the number of records committed. */
+        public synchronized int flushStaged() throws IOException {
+            return writeGroup(List.of());
+        }
+
+        private void commitLoop() {
+            while (committerRunning) {
+                try {
+                    synchronized (stageLock) {
+                        if (staged.isEmpty()) {
+                            stageLock.wait(100);
+                            continue;
+                        }
+                        long due = stagedSinceNanos + GROUP_COMMIT_DELAY_NANOS - System.nanoTime();
+                        if (staged.size() < GROUP_COMMIT_RECORDS && due > 0) {
+                            stageLock.wait(due / 1_000_000L, (int) (due % 1_000_000L));
+                            continue;
+                        }
+                    }
+                    flushStaged();
+                } catch (InterruptedException e) {
+                    return;
+                } catch (IOException e) {
+                    lastFailure = e.getMessage();
+                }
+            }
+        }
+
+        /** Caller holds this. Writes the staged frames followed by extra, in arrival order, with one fsync. */
+        private int writeGroup(List<byte[]> extra) throws IOException {
+            List<byte[]> group;
+            long since;
+            synchronized (stageLock) {
+                group = new ArrayList<>(staged.size() + extra.size());
+                group.addAll(staged);
+                since = stagedSinceNanos;
+                staged.clear();
+            }
+            int fromStage = group.size();
+            group.addAll(extra);
+            if (group.isEmpty()) return 0;
+            try {
+                writeAndSync(group);
+            } catch (IOException e) {
+                lostRecords += fromStage;
+                lastFailure = e.getMessage();
+                throw e;
+            }
+            if (fromStage > 0) {
+                groupCommits++;
+                groupedRecords += fromStage;
+                maxGroup = Math.max(maxGroup, fromStage);
+                maxCommitLatencyNanos = Math.max(maxCommitLatencyNanos, System.nanoTime() - since);
+            }
+            return group.size();
         }
 
         private Path segPath(int n) { return dir.resolve(String.format("wal-%08d.seg", n)); }
@@ -204,9 +298,12 @@ public final class CircuitBreakerAndWal implements AutoCloseable {
             return n;
         }
 
-        /** Appends frames and fsyncs once for the whole group (group commit). */
+        /** Appends frames synchronously (after anything staged) and fsyncs once for the whole group. */
         public synchronized void append(List<byte[]> frames) throws IOException {
-            if (frames.isEmpty()) return;
+            writeGroup(frames);
+        }
+
+        private void writeAndSync(List<byte[]> frames) throws IOException {
             if (writer.size() >= SEGMENT_LIMIT) {
                 writer.force(true);
                 writer.close();
@@ -306,11 +403,33 @@ public final class CircuitBreakerAndWal implements AutoCloseable {
         public synchronized long bytesWritten() { return bytesWritten; }
         public synchronized long fsyncs() { return fsyncs; }
         public synchronized Position committed() { return committed; }
+        public int staged() { synchronized (stageLock) { return staged.size(); } }
+        public synchronized long groupCommits() { return groupCommits; }
+        public synchronized long groupedRecords() { return groupedRecords; }
+        public synchronized long maxGroup() { return maxGroup; }
+        public synchronized double maxCommitLatencyMs() { return maxCommitLatencyNanos / 1e6; }
+        public synchronized long lostRecords() { return lostRecords; }
+        public String lastFailure() { return lastFailure; }
 
+        /** Stops the committer, commits anything staged, then closes. Not synchronized: the committer may be
+         *  waiting for this monitor, so it must be joined before the final flush takes it. */
         @Override
-        public synchronized void close() throws IOException {
-            writer.force(true);
-            writer.close();
+        public void close() throws IOException {
+            committerRunning = false;
+            Thread t = committer;
+            if (t != null) {
+                t.interrupt();
+                try {
+                    t.join(2000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            synchronized (this) {
+                flushStaged();
+                writer.force(true);
+                writer.close();
+            }
         }
     }
 
@@ -373,11 +492,10 @@ public final class CircuitBreakerAndWal implements AutoCloseable {
             }
         }
         try {
-            wal.append(List.of(spill.frame48()));
+            wal.enqueue(spill.frame48());           // v2.1: group commit (64 records or 10 ms), no fsync per frame
             spilled.incrementAndGet();
         } catch (IOException e) {
-            dropped.incrementAndGet();
-            lastError = "WAL append failed: " + e.getMessage();
+            lastError = "WAL append failed: " + e.getMessage();   // the staged group is counted in wal.lostRecords()
         }
     }
 
@@ -539,9 +657,13 @@ public final class CircuitBreakerAndWal implements AutoCloseable {
         m.put("walPending", wal.pending());
         m.put("walBytesWritten", wal.bytesWritten());
         m.put("walFsyncs", wal.fsyncs());
+        m.put("walStaged", wal.staged());
+        m.put("walGroupCommits", wal.groupCommits());
+        m.put("walMaxGroup", wal.maxGroup());
+        m.put("walMaxCommitLatencyMs", Math.round(wal.maxCommitLatencyMs() * 100) / 100.0);
         m.put("walTornBytesRecovered", wal.truncatedBytes());
         m.put("spilled", spilled.get());
-        m.put("dropped", dropped.get());
+        m.put("dropped", dropped.get() + wal.lostRecords());
         m.put("writtenLive", writtenLive.get());
         m.put("writtenReplay", writtenReplay.get());
         m.put("duplicatesAbsorbed", duplicates.get());
