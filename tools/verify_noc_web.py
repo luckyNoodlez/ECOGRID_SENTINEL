@@ -123,7 +123,9 @@ class Browser:
         self.port = s.getsockname()[1]
         s.close()
         self.profile = tempfile.mkdtemp(prefix="eg-noc-")
-        self.proc = subprocess.Popen([exe, "--headless=new", f"--remote-debugging-port={self.port}", f"--user-data-dir={self.profile}",
+        # CI on Ubuntu 24.04 forbids the unprivileged user namespaces Chrome's sandbox needs (AppArmor)
+        extra = ["--no-sandbox"] if sys.platform.startswith("linux") and os.environ.get("CI") else []
+        self.proc = subprocess.Popen([exe, "--headless=new", *extra, f"--remote-debugging-port={self.port}", f"--user-data-dir={self.profile}",
                                       "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-extensions",
                                       "--disable-features=msEdgeSidebarV2,Translate", "--window-size=1280,900", "about:blank"],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

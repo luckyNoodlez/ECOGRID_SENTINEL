@@ -1,0 +1,52 @@
+# EcoGrid Sentinel v2.1 - publish the NOC (6_noc-web) to GitHub Pages (roadmap #18).
+# Pages has no Java gateway behind it, so the site runs in Digital Twin mode: the full codec, Edge SIS and
+# chaos scenarios execute in the browser. Before publishing, the type gate and the WCAG / keyboard checks
+# must pass on exactly the files that are uploaded.
+# One-time setting: repository Settings -> Pages -> Source: "GitHub Actions". (Private repositories need a
+# plan that includes Pages.)
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths: ["6_noc-web/**", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - run: npm install -g typescript@6.0.3 && npm install --no-save --prefix . axe-core@4
+      - run: python3 tools/check_js_types.py
+      - run: python3 tools/verify_noc_web.py --axe node_modules/axe-core/axe.min.js --base file
+        env: { CHROME_PATH: /usr/bin/google-chrome }
+      - name: Stage the site (twin mode forced, no gateway probe)
+        run: |
+          mkdir -p _site
+          cp -r 6_noc-web/. _site/
+          rm -rf _site/types _site/tsconfig.json
+          touch _site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: _site }
+
+  deploy:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

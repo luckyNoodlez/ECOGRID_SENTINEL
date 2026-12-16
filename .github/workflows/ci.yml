@@ -1,0 +1,140 @@
+# EcoGrid Sentinel v2.1 - continuous integration (roadmap #1). Every job runs one slice of
+# tools/run_all_tests.py (the same runner as run_local_demo.sh / run_local_demo.ps1) or a Linux-only proof.
+name: ci
+
+on:
+  push:
+    branches: [main, "v2.*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONIOENCODING: utf-8
+  PGHOST: localhost
+  PGUSER: ecogrid
+  PGPASSWORD: ecogrid-ci-only
+
+jobs:
+  ssot-and-network:
+    name: SSOT, XSD 1.1, XPath, info theory, ACL model
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install "xmlschema>=4,<5" "elementpath>=4,<6"
+      - run: python tools/run_all_tests.py --only ssot,network
+
+  cpp:
+    name: C++17 RTU (dev + release builds)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/run_all_tests.py --only cpp
+      - name: Release build carries no demo key and refuses to start without keys
+        run: |
+          cmake -S 1_edge-cpp -B 1_edge-cpp/build-release -DCMAKE_BUILD_TYPE=Release -DECOGRID_DEV_MODE=OFF
+          cmake --build 1_edge-cpp/build-release -j 4
+          if grep -q LINK-DEMO 1_edge-cpp/build-release/sector_sim; then echo "demo key bytes in release binary"; exit 1; fi
+          if ECOGRID_MODE=production ./1_edge-cpp/build-release/sector_sim --duration 1; then echo "release RTU started without keys"; exit 1; fi
+          echo "release guard OK"
+
+  java:
+    name: Java 17 gateway (javac -Xlint + Maven verify)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17", cache: maven }
+      - run: python3 tools/run_all_tests.py --only java
+      - run: mvn -B -q -f 4_middleware-java/pom.xml verify
+
+  sql:
+    name: PostgreSQL 16 schema + 20 ACID / partition tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_USER: ecogrid, POSTGRES_PASSWORD: ecogrid-ci-only, POSTGRES_DB: postgres }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U ecogrid" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/run_all_tests.py --only sql --pg-port 5432
+
+  web-types:
+    name: NOC scripts - tsc --checkJs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - run: npm install -g typescript@6.0.3
+      - run: python3 tools/check_js_types.py
+
+  e2e-native:
+    name: Live chain RTU -> gateway -> PostgreSQL + headless WCAG/keyboard checks
+    runs-on: ubuntu-latest
+    needs: [cpp, java, sql]
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_USER: ecogrid, POSTGRES_PASSWORD: ecogrid-ci-only, POSTGRES_DB: postgres }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U ecogrid" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17", cache: maven }
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - name: PostgreSQL JDBC driver + axe-core
+        run: |
+          mvn -B -q -f 4_middleware-java/pom.xml dependency:get -Dartifact=org.postgresql:postgresql:42.7.15
+          npm install --no-save --prefix . axe-core@4
+      - name: Full runner (build, SQL, live chain, browser offline + live)
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+        run: python3 tools/run_all_tests.py --pg-port 5432 --axe node_modules/axe-core/axe.min.js --json var/run_all.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: run-all-report, path: var/run_all.json, if-no-files-found: ignore }
+
+  acl-netns-probe:
+    name: Cisco ACLs as nftables - real packets in network namespaces
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y -q nftables iproute2
+      - run: sudo python3 tools/acl_netns_probe.py --markdown
+
+  compose-e2e:
+    name: Docker Compose zones (lab + production overlay)
+    runs-on: ubuntu-latest
+    needs: [cpp, java]
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tools/compose_e2e.sh
+
+  portable-runner:
+    name: Runner on ${{ matrix.os }} (SSOT + Java)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - run: pip install "xmlschema>=4,<5" "elementpath>=4,<6"
+      - run: python tools/run_all_tests.py --only ssot,java

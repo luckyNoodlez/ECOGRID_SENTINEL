@@ -127,6 +127,8 @@
       if (params.gateway) return [params.gateway.replace(/\/+$/, "")];
       var list = [];
       var proto = global.location.protocol;
+      // Static hosting (GitHub Pages) has no gateway behind it: stay in Digital Twin mode without probing.
+      if (/\.github\.io$/.test(global.location.hostname)) return list;
       if (proto === "http:" || proto === "https:") list.push(global.location.origin);
       if (list.indexOf("http://localhost:8443") < 0) list.push("http://localhost:8443");
       return list;
