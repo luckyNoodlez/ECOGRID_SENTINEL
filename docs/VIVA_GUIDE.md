@@ -117,7 +117,7 @@ At-least-once delivery (priority ring + fsync'd WAL replay) plus idempotent upse
 **Isn't an fsync per frame slow? (v2.1)**
 It was: about 0.8-0.95 ms per frame on the demo laptop's SSD, one fsync per spilled frame. **Group commit** stages
 records and syncs once per 64 records or 10 ms, whichever comes first. The 10 ms bound keeps the worst-case loss
-window explicit. Proof: section `walGroupCommit` of `GatewayMain --self-test` (356 checks).
+window explicit. Proof: section `walGroupCommit` of `GatewayMain --self-test` (357 checks).
 
 *The exact batching (`CircuitBreakerAndWal.DiskWal`):*
 - **One global queue.** There is a single staging list for the whole gateway, not one per node. Spilled frames from all 12 RTUs join it in arrival order, so the WAL replays in arrival order.
@@ -189,7 +189,7 @@ real bug: the overview's "updated hh:mm:ss" line re-announced every second; it i
 | Frame | 48 B authenticated -> 84 B on the wire (96 Hamming codewords, 96 x 7 interleaved) |
 | Survival at 1.5 % BER | 64.9 % with FEC (measured about 65 %), 0.30 % without |
 | Golden vectors | 15 frames + NIST AES-256 / GCM TC16, identical in C++, Java, Python, JavaScript |
-| Gateway self-test | 356 checks |
+| Gateway self-test | 357 checks |
 | Database self-test | 20 assertions (ACID, LOTO, DoD, audit, partitions, retention, privileges) |
 | ACL flows | 28, modelled and sent as real packets |
 | Browser | 4 pages x 2 widths x 2 themes, 0 axe violations; keyboard and live-region checks on every page |

@@ -282,7 +282,7 @@ Produced by `python tools/run_all_tests.py` (24 passed, 0 failed; the nftables p
 | C++ golden vectors (`test_vectors_cpp`) | **15/15** frames + 3/3 entropy vectors |
 | C++ RTU daemon self-test (durable anti-replay, plant bus, Modbus, GPIO fail-safe) | pass, 0 failures |
 | Cisco conduit matrix (`verify_acl_matrix.py`) / real packets in namespaces (`acl_netns_probe.py`, CI) | **28/28** flows + 2/2 negative tests (broken rules caught) |
-| Java gateway self-test (`--self-test`, run by `mvn verify`) | **356/356** |
+| Java gateway self-test (`--self-test`, run by `mvn verify`) | **357/357** |
 | PostgreSQL self-test (`04_acid_selftest.sql`: ACID, LOTO, DoD, audit, partitions, retention, privileges) | **20/20**, v2.0 table migrated in place |
 | `tsc --noEmit --checkJs` over the NOC scripts | 0 diagnostics, 3/3 injected mistakes caught |
 | NOC offline (`file://`, twin): 16 page/viewport/theme runs + 62 behaviour, keyboard and live-region checks | **78/78**, 0 axe violations, 0 console errors |

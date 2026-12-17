@@ -133,7 +133,7 @@ public final class NocHttpBridge implements AutoCloseable {
             securityHeaders(ex);
             if (path.startsWith("/api/")) {
                 if (!cors(ex)) {
-                    json(ex, 403, MiniJson.obj("ok", false, "error", "origin not allowed"));
+                    reject(ex, 403, "origin not allowed");
                     return;
                 }
                 if ("OPTIONS".equals(method)) {
@@ -144,14 +144,14 @@ public final class NocHttpBridge implements AutoCloseable {
                     return;
                 }
                 if ("POST".equals(method) && !policy.tokenAccepted(ex.getRequestHeaders().getFirst("X-EcoGrid-Token"))) {
-                    json(ex, 401, MiniJson.obj("ok", false, "error", "missing or wrong X-EcoGrid-Token"));
+                    reject(ex, 401, "missing or wrong X-EcoGrid-Token");
                     return;
                 }
                 api(ex, method, path);
             } else if ("GET".equals(method) || "HEAD".equals(method)) {
                 serveStatic(ex, path);
             } else {
-                json(ex, 405, MiniJson.obj("ok", false, "error", "method not allowed"));
+                reject(ex, 405, "method not allowed");
             }
         } catch (IllegalArgumentException e) {
             json(ex, 400, MiniJson.obj("ok", false, "error", e.getMessage()));
@@ -429,6 +429,30 @@ public final class NocHttpBridge implements AutoCloseable {
         }
         ex.sendResponseHeaders(200, data.length);
         ex.getResponseBody().write(data);
+    }
+
+    /**
+     * Refuses a request before its body was read. The unread body is drained here (up to MAX_BODY) instead of
+     * leaving it to the JDK server on close, so a keep-alive connection is clean for the next request; a body
+     * too large to drain closes the connection. Hardening after an intermittent CI timeout on a second POST
+     * over one TLS connection (not reproduced locally on JDK 21).
+     */
+    private static void reject(HttpExchange ex, int status, String error) {
+        boolean drained = false;
+        try (InputStream in = ex.getRequestBody()) {
+            byte[] buf = new byte[4096];
+            long total = 0;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > MAX_BODY) break;
+            }
+            drained = n <= 0;
+        } catch (IOException ignored) {
+            // client went away; the connection is closed below
+        }
+        if (!drained) ex.getResponseHeaders().set("Connection", "close");
+        json(ex, status, MiniJson.obj("ok", false, "error", error));
     }
 
     private static void json(HttpExchange ex, int status, Object body) {

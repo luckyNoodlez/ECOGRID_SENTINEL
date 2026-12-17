@@ -985,6 +985,16 @@ final class SelfTest {
                     .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(chaos)).build(),
                     HttpResponse.BodyHandlers.ofString());
             check(r.statusCode() == 401, "POST with a wrong X-EcoGrid-Token -> 401");
+            // a rejected POST with a 12 KiB body: its unread bytes must be drained, or the next request on the same
+            // keep-alive connection stalls (CI regression, v2.1)
+            String big = "{\"pad\":\"" + "x".repeat(12 * 1024) + "\"}";
+            long tBig = System.nanoTime();
+            r = tls.send(HttpRequest.newBuilder(URI.create(base + "/api/chaos")).timeout(Duration.ofSeconds(5)).header("X-EcoGrid-Token", token + "x")
+                    .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(big)).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> after = get(tls, base + "/api/health");
+            check(r.statusCode() == 401 && after.statusCode() == 200 && System.nanoTime() - tBig < 3_000_000_000L,
+                    "rejected 12 KiB POST drained: next request on the connection answers at once");
             r = tls.send(HttpRequest.newBuilder(URI.create(base + "/api/reserve")).timeout(Duration.ofSeconds(5)).header("X-EcoGrid-Token", token)
                     .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString("{\"node\":\"S2\",\"requester_id\":\"UOB-2024-12345\","
                             + "\"email\":\"lab.user@uobabylon.edu.iq\",\"start_date\":\"" + LocalDate.now().plusDays(3) + "\",\"duration\":1,"
