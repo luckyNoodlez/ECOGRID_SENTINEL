@@ -2,7 +2,7 @@
 // Huffman codec_v1, telemetry quantisation, frame seal/open and the Miller-Madow entropy estimator.
 //
 // Zero external dependencies so it compiles anywhere (MinGW, MSVC, GCC, Clang, Alpine). Verified at
-// test time against FIPS-197 C.3, the GCM spec test case 16 and the 10 golden vectors in
+// test time against FIPS-197 C.3, the GCM spec test case 16 and the 15 golden frame vectors in
 // shared/test_vectors.json. This is a portable reference implementation, not a constant-time
 // side-channel-hardened one: a production RTU would use its MCU's AES engine or OpenSSL EVP.
 #pragma once

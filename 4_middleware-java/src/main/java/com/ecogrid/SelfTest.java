@@ -897,6 +897,18 @@ final class SelfTest {
     private void production(Topology topo, Path tmp) throws Exception {
         String name = "production policy + PKCS#12 TLS + API token";
         section(name);
+        // gateway boot epoch: fsync'd and fail-closed (a corrupt counter must not restart at epoch 1 and reuse IVs)
+        Path epochDir = Files.createDirectories(tmp.resolve("gw-epoch"));
+        int e1 = GatewayRuntime.nextGatewayEpoch(epochDir), e2 = GatewayRuntime.nextGatewayEpoch(epochDir);
+        Files.writeString(epochDir.resolve("gateway_epoch.dat"), "garbage");
+        boolean epochRefused;
+        try {
+            GatewayRuntime.nextGatewayEpoch(epochDir);
+            epochRefused = false;
+        } catch (IOException expected) {
+            epochRefused = true;
+        }
+        check(e1 == 1 && e2 == 2 && epochRefused, "gateway epoch persists (1 -> 2); corrupt gateway_epoch.dat -> refuse to start");
         java.util.function.Function<Map<String, String>, String> probe = env -> {
             try {
                 com.ecogrid.config.SecurityPolicy.fromEnv(env);

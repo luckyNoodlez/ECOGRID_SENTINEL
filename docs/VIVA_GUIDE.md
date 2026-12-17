@@ -2,7 +2,10 @@
 
 A defence script for the capstone: a 10-minute live demo, then the questions examiners are most likely to ask,
 course by course, with short answers and the file or test that proves each one. Every number below is produced
-by a test in this repository; the command that reproduces it is given next to it.
+by a test in this repository; the command that reproduces it is given next to it. Generated code artifacts
+mechanically proven; entropy calibration and physics residual model are hand-tuned. Authorship matrix, STRIDE /
+IEC 62443 gap table and the pre-exam audit: [`SECURITY_AND_AUTHORSHIP.md`](SECURITY_AND_AUTHORSHIP.md),
+[`PRE_EXAM_AUDIT.md`](PRE_EXAM_AUDIT.md).
 
 ---
 
@@ -38,8 +41,11 @@ and entering MAINTENANCE energises the lockout relay before anything else. `--pl
 whole RTU through a simulated RS-485 slave; the 15 plant-bus self-test cases include fault injection.
 
 **What stops a reboot from reusing a GCM IV?**
-The IV is `node || key_id || boot_epoch || seq || unix_ts`. `boot_epoch` is incremented and fsync'd before the first
-frame of each boot, so `(boot_epoch, seq)` never repeats. v2.1 also persists the RTU's **downlink anti-replay
+The IV is 12 B (96 bits): `node(1) || key_id[3:0](1) || boot_epoch(2) || seq(4) || unix_ts(4)`, all taken from the
+16 B authenticated header (magic 2 + ver_flags 1 + node 1 + epoch 2 + seq 4 + ts 4 + payload_len 1 + key_id 1).
+`boot_epoch` is incremented and fsync'd (tmp + fsync + atomic rename) before the daemon starts, so before the first
+frame with seq 0, and `(boot_epoch, seq)` never repeats. It is fail-closed: a failed write or fsync, or an epoch file
+that exists but is corrupt, stops the RTU with exit 2 instead of restarting at epoch 1 (the gateway does the same). v2.1 also persists the RTU's **downlink anti-replay
 window** (fsync'd) and the gateway's epoch, so a command captured before a power cycle cannot be replayed after it.
 
 **What is the release guard? (v2.1)**
@@ -116,8 +122,9 @@ At-least-once delivery (priority ring + fsync'd WAL replay) plus idempotent upse
 
 **Isn't an fsync per frame slow? (v2.1)**
 It was: about 0.8-0.95 ms per frame on the demo laptop's SSD, one fsync per spilled frame. **Group commit** stages
-records and syncs once per 64 records or 10 ms, whichever comes first. The 10 ms bound keeps the worst-case loss
-window explicit. Proof: section `walGroupCommit` of `GatewayMain --self-test` (357 checks).
+records and wakes the committer at 64 records or 10 ms, whichever comes first. The bound: **<= 10 ms wakeup
+trigger at nominal rate; unbounded up to the current global flush size during bursts** (measured 3, 5 and 8 fsyncs
+across 5,000-frame replay runs, ~625-1,667 frames/flush). Proof: section `walGroupCommit` of `GatewayMain --self-test` (358 checks).
 
 *The exact batching (`CircuitBreakerAndWal.DiskWal`):*
 - **One global queue.** There is a single staging list for the whole gateway, not one per node. Spilled frames from all 12 RTUs join it in arrival order, so the WAL replays in arrival order.
@@ -188,8 +195,10 @@ real bug: the overview's "updated hh:mm:ss" line re-announced every second; it i
 |---|---|
 | Frame | 48 B authenticated -> 84 B on the wire (96 Hamming codewords, 96 x 7 interleaved) |
 | Survival at 1.5 % BER | 64.9 % with FEC (measured about 65 %), 0.30 % without |
-| Golden vectors | 15 frames + NIST AES-256 / GCM TC16, identical in C++, Java, Python, JavaScript |
-| Gateway self-test | 357 checks |
+| Header and IV | 16 B AAD header (2+1+1+2+4+4+1+1); 12 B / 96-bit IV (1+1+2+4+4); CRC-32 over bytes 0..43 (44 B) |
+| Golden vectors | 15 frame vectors + 3 entropy vectors + 3 standard checks (FIPS-197 AES-256, GCM TC16, CRC-32), identical in C++, Java, Python, JavaScript |
+| Gateway self-test | 358 checks |
 | Database self-test | 20 assertions (ACID, LOTO, DoD, audit, partitions, retention, privileges) |
 | ACL flows | 28, modelled and sent as real packets |
-| Browser | 4 pages x 2 widths x 2 themes, 0 axe violations; keyboard and live-region checks on every page |
+| Browser | 4 pages x 2 widths x 2 themes: 0 axe violations (axe-core 4.14.1, tags wcag2a/aa, wcag21a/aa, wcag22aa, best-practice) + automated keyboard/live-region checks; conformance not formally certified |
+| Security levels | design target SL-3 (OT, DMZ) and SL-2 (IT); not assessed or certified against IEC 62443-3-3 |

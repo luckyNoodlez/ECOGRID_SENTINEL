@@ -77,14 +77,23 @@ public final class GatewayRuntime implements AutoCloseable {
         });
     }
 
-    /** Persisted gateway boot counter: the downlink IV (node||key||epoch||seq||ts) never repeats across restarts. */
-    static int nextGatewayEpoch(Path dir) throws IOException {
+    /**
+     * Persisted gateway boot counter: the downlink IV (node||key||epoch||seq||ts) never repeats across restarts.
+     * Fail-closed: no file = first start; a file that exists but cannot be read or parsed throws (restarting at
+     * epoch 1 would reuse downlink IVs), as does a failed write or fsync.
+     */
+    public static int nextGatewayEpoch(Path dir) throws IOException {
         Path p = dir.resolve("gateway_epoch.dat");
         int e = 0;
-        try {
-            e = Integer.parseInt(Files.readString(p, StandardCharsets.US_ASCII).trim());
-        } catch (IOException | NumberFormatException ignored) {
-            // first start
+        if (Files.exists(p)) {
+            try {
+                e = Integer.parseInt(Files.readString(p, StandardCharsets.US_ASCII).trim());
+            } catch (NumberFormatException bad) {
+                e = -1;
+            }
+            if (e < 1 || e > 0xFFFF) {
+                throw new IOException(p + " is unreadable or corrupt: refusing to start (GCM IV reuse risk)");
+            }
         }
         e = (e + 1) & 0xFFFF;
         if (e == 0) e = 1;

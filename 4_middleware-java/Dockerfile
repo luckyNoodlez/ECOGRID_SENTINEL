@@ -1,7 +1,7 @@
 # EcoGrid Sentinel v2.0 - DMZ Gateway image (Java 17).
 # Build context = repository root (the gateway needs the XML SSOT, the golden vectors and the NOC web files):
 #   docker build -f 4_middleware-java/Dockerfile -t ecogrid/gateway:2.0 .
-# The build fails if the offline self-test (357 checks in v2.1) does not pass.
+# The build fails if the offline self-test (358 checks in v2.1) does not pass.
 
 # ---------------------------------------------------------------- build stage
 FROM maven:3.9-eclipse-temurin-17 AS build

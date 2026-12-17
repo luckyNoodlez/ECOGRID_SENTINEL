@@ -5,6 +5,13 @@
 **Distributed SCADA & microgrid resilience platform for the 12-node HelioGrid Campus Microgrid
 (University of Babylon, Hillah campus pilot). One capstone that joins six courses.**
 
+**Thesis.** Safety and integrity in a small OT microgrid can be enforced at the edge and proven end to end: every
+frame is authenticated, error-corrected and replay-checked from the RTU to the database, and every physical
+interlock is decided by the RTU itself. One XML source of truth and one set of golden vectors keep four
+implementations byte-identical, and each claim is tied to an automated test that CI re-runs on every push.
+Authorship, scope of proof and the STRIDE / IEC 62443 gap table: [`docs/SECURITY_AND_AUTHORSHIP.md`](docs/SECURITY_AND_AUTHORSHIP.md);
+pre-exam code audit with file:line references: [`docs/PRE_EXAM_AUDIT.md`](docs/PRE_EXAM_AUDIT.md).
+
 | # | Course | Folder | What it contributes |
 |---|--------|--------|---------------------|
 | 1 | Programming in C++ | [`1_edge-cpp/`](1_edge-cpp) | Multithreaded RTU daemon for all 12 field nodes: physics, frame codec, AES-256-GCM, Hamming(7,4), RF noise, **Edge SIS** interlocks |
@@ -12,10 +19,13 @@
 | 3 | Internet Architecture | [`3_network-cisco/`](3_network-cisco) | IEC 62443 zones & conduits, dual-stack IPv4 + IPv6 ULA Cisco ZBFW/ACL config, conduit test matrix |
 | 4 | OOP with Java | [`4_middleware-java/`](4_middleware-java) | DMZ gateway: 4-stage ingest pipeline, circuit breaker + crash-safe WAL, REST/SSE NOC bridge |
 | 5 | Database Systems | [`5_database-sql-xml/`](5_database-sql-xml) | PostgreSQL 16 3NF schema, ACID PL/pgSQL functions, JSONB audit triggers, XSD-validated XML manifest, XPath |
-| 6 | Webpage Design | [`6_noc-web/`](6_noc-web) | HelioGrid_Web upgraded into a WCAG 2.2 AA NOC: live SSE or in-browser Digital Twin, Chaos Engineering bar, trade-off modals |
+| 6 | Webpage Design | [`6_noc-web/`](6_noc-web) | HelioGrid_Web upgraded into a NOC tested against WCAG 2.2 AA (automated, not certified): live SSE or in-browser Digital Twin, Chaos Engineering bar, trade-off modals |
 
 Everything is generated from one source of truth (`5_database-sql-xml/xml/campus_microgrid.xml`) and checked
-against one set of golden vectors (`shared/test_vectors.json`) in **C++, Java, Python and JavaScript**.
+against one set of golden vectors in **C++, Java, Python and JavaScript**: `shared/test_vectors.json` holds
+**15 frame vectors (V01-V15) + 3 entropy vectors + 3 standard checks** (FIPS-197 AES-256, GCM test case 16, CRC-32
+check value). Generated code artifacts are mechanically proven by those tests; entropy calibration and the physics
+residual model are hand-tuned.
 
 **v2.1 hardening** (each item landed with its own regression test): durable downlink anti-replay, release builds
 without demo keys and a fail-fast production mode (PKCS#12 TLS, API token), a 96 x 7 burst interleaver, sector
@@ -102,15 +112,15 @@ java -jar 4_middleware-java/target/ecogrid-gateway.jar --db-url jdbc:postgresql:
 
 ```mermaid
 flowchart LR
-  subgraph OT["ZONE_OT  VLAN 10  10.0.1.0/24  fd00:ec0:1::/64  SL-3"]
+  subgraph OT["ZONE_OT  VLAN 10  10.0.1.0/24  fd00:ec0:1::/64  target SL-3"]
     RTU["sector_sim (C++17)<br/>12 RTUs S1-S4 B1-B4 F1-F4<br/>Edge SIS: LOTO, SoC &ge; 20 %, thermal, role"]
     PLANT["IPlantBus<br/>sim | Modbus RTU + GPIO LOTO"]
     PLANT --- RTU
   end
-  subgraph DMZ["ZONE_DMZ  VLAN 20  10.0.2.0/24  SL-3"]
+  subgraph DMZ["ZONE_DMZ  VLAN 20  10.0.2.0/24  target SL-3"]
     GW["GatewayMain (Java 17)<br/>1 tiered pre-auth buckets + anti-replay<br/>2 interleave/Hamming, CRC-32, AES-256-GCM, Huffman<br/>3 multi-channel Miller-Madow entropy<br/>4 breaker + ring + group-commit WAL"]
   end
-  subgraph IT["ZONE_IT  VLAN 30  10.0.3.0/24  SL-2"]
+  subgraph IT["ZONE_IT  VLAN 30  10.0.3.0/24  target SL-2"]
     DB[("PostgreSQL 16<br/>3NF, daily partitions,<br/>ACID functions, JSONB audit")]
     NOC["NOC web, 4 pages<br/>live SSE or Digital Twin"]
   end
@@ -121,7 +131,7 @@ flowchart LR
 ```
 
 ```text
- ZONE_OT  VLAN 10  10.0.1.0/24  fd00:ec0:1::/64  SL-3        ZONE_DMZ  VLAN 20  10.0.2.0/24  SL-3          ZONE_IT  VLAN 30  10.0.3.0/24  SL-2
+ ZONE_OT  VLAN 10  10.0.1.0/24  fd00:ec0:1::/64  SL-T 3      ZONE_DMZ  VLAN 20  10.0.2.0/24  SL-T 3        ZONE_IT  VLAN 30  10.0.3.0/24  SL-T 2 (targets)
  +----------------------------------------+   UDP 5001     +---------------------------------------+  TCP 5432  +---------------------------+
  | sector_sim (C++17)  12 RTU threads     | -------------> | GatewayMain (Java 17)                 | ---------> | PostgreSQL 16  10.0.3.20  |
  |  S1-S4 solar 135 kWp  B1-B4 250 kWh    |  84 B frames   |  Stage 1 PreAuthGuard (token bucket,  |  JDBC      |  3NF + PL/pgSQL + audit   |
@@ -178,9 +188,15 @@ gateway reassembles. Minor 1 (v2.0) frames are still accepted.
 | 0x0F | 1 | `key_id` | [3:0] 1 uplink, 2 downlink; [7:4] Huffman codebook id (v2.1) |
 | 0x10 | 12 | `ciphertext` | fixed slot: length of the ciphertext leaks nothing |
 | 0x1C | 16 | `gcm_tag` | |
-| 0x2C | 4 | `crc32_be` | over bytes 0..43 |
+| 0x2C | 4 | `crc32_be` | over bytes 0..43 (44 B = header + ciphertext + tag) |
 
-**96-bit GCM IV** = `node_id || key_id || boot_epoch(2) || seq_nonce(4) || unix_ts(4)`, rebuilt identically by
+**Header (AAD) = 16 B** = magic 2 + ver_flags 1 + node_id 1 + boot_epoch 2 + seq_nonce 4 + unix_ts 4 + payload_len 1 +
+key_id 1. **Frame = 48 B** = 16 header + 12 ciphertext + 16 tag + 4 CRC. The CRC is computed after sealing and checked
+on receive right after the Hamming decode, before anti-replay and GCM: it catches Hamming mis-corrections (2+ bit
+errors in one codeword) before any key is used, and separates channel damage from tampering.
+
+**96-bit (12 B) GCM IV** = `node_id(1) || key_id[3:0](1) || boot_epoch(2) || seq_nonce(4) || unix_ts(4)` (only the key
+nibble enters the IV; the codebook nibble is authenticated through the AAD), rebuilt identically by
 C++, Java and JavaScript from the authenticated header, so it is never transmitted separately and never repeats
 while `(boot_epoch, seq_nonce)` does not.
 
@@ -213,7 +229,7 @@ Full tables (BER 0.5-5 %, Monte Carlo with real AES-GCM + CRC, entropy classes):
    and load steps do not alarm.
 4. **Circuit breaker + WAL** (`resilience/CircuitBreakerAndWal.java`): CLOSED -> OPEN after 5 failed batches, 5 s
    cool-down -> HALF_OPEN probe. 16,384-slot priority ring (CRITICAL frames are never dropped) spills to a crash-safe
-   WAL of `[4 B length | 48 B frame | 4 B CRC-32]` records, group-committed (one `fsync` per 64 records or 10 ms; v2.1);
+   WAL of `[4 B length | 48 B frame | 4 B CRC-32]` records, group-committed: the committer wakes within **<= 10 ms** (or at 64 staged records) at nominal rate, but each fsync takes everything staged, so during bursts a flush is unbounded up to the current global stage (measured 3, 5 and 8 fsyncs across 5,000-frame replay runs, ~625-1,667 frames per flush; v2.1);
    recovery drains 70 % live / 30 % replay into
    idempotent upserts keyed on `(node_id, boot_epoch, seq_nonce)`, so replay is exactly-once.
 
@@ -264,7 +280,9 @@ any axe-core WCAG 2.0/2.1/2.2 A/AA violation, console error, CSP violation or ho
 light and dark, then exercises every chaos trigger, every modal, the SIS tests, the reservation rules and the codec.
 v2.1 adds keyboard checks on every page (Tab reaches every control once in DOM order, visible focus ring, never hidden
 behind sticky content, Shift+Tab, skip link first) and live-region checks (polite, declared in the static HTML,
-quiet while idle). `tools/check_js_types.py` runs `tsc --noEmit --checkJs` over the scripts with
+quiet while idle). WCAG status: **0 axe violations** (axe-core 4.14.1 locally, latest 4.x in CI; rule tags
+`wcag2a, wcag2aa, wcag21a, wcag21aa, wcag22aa, best-practice`) **+ automated keyboard/live-region checks;
+conformance not formally certified** (no manual screen-reader audit). `tools/check_js_types.py` runs `tsc --noEmit --checkJs` over the scripts with
 `types/ecogrid-globals.d.ts` and proves the gate by injecting three mistakes.
 
 ---
@@ -272,6 +290,7 @@ quiet while idle). `tools/check_js_types.py` runs `tsc --noEmit --checkJs` over 
 ## 6. Verification record (v2.1, 2026-12-16, Windows 11, JDK 21, g++ 16, PostgreSQL 16.15, Edge headless)
 
 Produced by `python tools/run_all_tests.py` (24 passed, 0 failed; the nftables probes need Linux root and run in CI).
+Generated code artifacts mechanically proven; entropy calibration and physics residual model are hand-tuned.
 
 | Check | Result |
 |---|---|
@@ -282,7 +301,7 @@ Produced by `python tools/run_all_tests.py` (24 passed, 0 failed; the nftables p
 | C++ golden vectors (`test_vectors_cpp`) | **15/15** frames + 3/3 entropy vectors |
 | C++ RTU daemon self-test (durable anti-replay, plant bus, Modbus, GPIO fail-safe) | pass, 0 failures |
 | Cisco conduit matrix (`verify_acl_matrix.py`) / real packets in namespaces (`acl_netns_probe.py`, CI) | **28/28** flows + 2/2 negative tests (broken rules caught) |
-| Java gateway self-test (`--self-test`, run by `mvn verify`) | **357/357** |
+| Java gateway self-test (`--self-test`, run by `mvn verify`) | **358/358** |
 | PostgreSQL self-test (`04_acid_selftest.sql`: ACID, LOTO, DoD, audit, partitions, retention, privileges) | **20/20**, v2.0 table migrated in place |
 | `tsc --noEmit --checkJs` over the NOC scripts | 0 diagnostics, 3/3 injected mistakes caught |
 | NOC offline (`file://`, twin): 16 page/viewport/theme runs + 62 behaviour, keyboard and live-region checks | **78/78**, 0 axe violations, 0 console errors |
@@ -308,8 +327,9 @@ mis-corrects before GCM runs.
 **Why compress before encrypting?** Ciphertext is incompressible. The fixed 12-byte slot stops length leaking
 which frames compressed well (a CRIME-style side channel).
 
-**Why is the IV built from the header?** Uniqueness is guaranteed by `(boot_epoch, seq_nonce)`; the epoch is persisted
-before the first frame after a reboot, so a power cycle cannot repeat an IV, which would break GCM completely.
+**Why is the IV built from the header?** Uniqueness is guaranteed by `(boot_epoch, seq_nonce)`; the epoch is fsync'd
+before the first frame after a reboot (and a corrupt epoch file stops the RTU instead of restarting at 1), so a power
+cycle cannot repeat an IV, which would break GCM completely.
 
 **Why two layers of anomaly detection?** The pre-auth guard is cheap and stops volume (floods) before crypto and disk;
 the post-auth entropy monitor sees *authenticated* but semantically wrong data (stuck sensor, replay, fuzzing by a
@@ -342,6 +362,11 @@ checked against the same golden vectors.
 * Set `ECOGRID_API_TOKEN` to require an `X-EcoGrid-Token` header on every POST, and `ECOGRID_TLS_KEYSTORE` /
   `ECOGRID_TLS_PASSWORD` (PKCS#12) to serve 8443 over HTTPS. CORS allows only `null` (file://) and localhost origins
   plus `ECOGRID_CORS_ORIGINS`.
+* Security levels are **design targets** (SL-3 for OT and DMZ, SL-2 for IT), not an IEC 62443 assessment or
+  certification. Known gaps (shared uplink key, shared API token, caller-asserted operator role) are listed in
+  [`docs/SECURITY_AND_AUTHORSHIP.md`](docs/SECURITY_AND_AUTHORSHIP.md). Physical interlocks never depend on the role.
+* The Cisco IPv6 ACLs are ZBFW class-map matches only; if they were applied as interface `ipv6 traffic-filter`s,
+  add `permit icmp any any nd-ns` / `nd-na` before the final deny, or neighbour discovery would stop.
 * The RF channel, the 12 RTUs and the dust storm are simulated; the physics is deliberately simple and documented
   in `1_edge-cpp/src/sector_sim.cpp`.
 
@@ -353,10 +378,10 @@ checked against the same golden vectors.
 EcoGrid_Sentinel/
   README.md  docker-compose.yml  docker-compose.prod.yml  run_local_demo.ps1  run_local_demo.sh
   .github/workflows/  ci.yml (9 jobs)  pages.yml (NOC to GitHub Pages)      .githooks/pre-commit (SSOT drift check)
-  docs/         VIVA_GUIDE.md  img/noc-overview.png
+  docs/         VIVA_GUIDE.md  SECURITY_AND_AUTHORSHIP.md  PRE_EXAM_AUDIT.md  img/noc-overview.png
   tools/        run_all_tests.py  sync_topology.py  verify_acl_matrix.py  acl_netns_probe.py  verify_xpath.py  verify_xsd11.py
                 verify_noc_web.py  check_js_types.py  tscheck.cjs  compose_e2e.sh
-  shared/       test_vectors.json (15 frame vectors + NIST + entropy vectors)
+  shared/       test_vectors.json (15 frame vectors + 3 entropy vectors + FIPS-197 / GCM TC16 / CRC-32 checks)
   1_edge-cpp/   CMakeLists.txt Dockerfile include/{rtu_frame,crypto_huffman,net_socket,plant_bus,modbus_rtu,gpio_line,topology_generated}.hpp src/{sector_sim,test_vectors_cpp}.cpp
   2_coding-infotheory/  codebook_v1.json  entropy_and_fec_lab.py  benchmarks.md
   3_network-cisco/      cisco_ios_acls.cfg  topology_diagram.svg  verification_matrix.md

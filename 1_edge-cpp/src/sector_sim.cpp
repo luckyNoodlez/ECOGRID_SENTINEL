@@ -202,25 +202,22 @@ Options parse_options(int argc, char** argv) {
     return o;
 }
 
-// Persisted boot counter: incremented on every start, written atomically (tmp + rename), so a power
-// cycle can never reuse (node, key, epoch, seq) => never reuses a GCM IV, never collides in the DB.
+// Persisted boot counter: incremented on every start and made durable (fsync'd tmp + atomic rename,
+// durable_write_file) BEFORE the daemon exists, i.e. before the first frame with seq_nonce 0 is sealed. A power
+// cycle can therefore never reuse (node, key, epoch, seq) => never reuses a GCM IV, never collides in the DB.
+// Fail-closed: a missing file means first boot (epoch 1); a file that exists but cannot be read or parsed, or a
+// failed write/fsync, throws, and main() exits 2 without transmitting (restarting at epoch 1 would reuse IVs).
 uint16_t next_boot_epoch(const std::string& dir) {
     fs::create_directories(dir);
     const fs::path file = fs::path(dir) / "boot_epoch.dat";
     unsigned long prev = 0;
-    {
+    if (fs::exists(file)) {
         std::ifstream in(file);
-        if (in) in >> prev;
+        if (!(in >> prev) || prev < 1 || prev > 65535)
+            throw std::runtime_error("boot_epoch.dat is unreadable or corrupt: refusing to start (GCM IV reuse risk)");
     }
     const uint16_t epoch = static_cast<uint16_t>((prev % 65535) + 1);
-    const fs::path tmp = fs::path(dir) / "boot_epoch.tmp";
-    {
-        std::ofstream out(tmp, std::ios::trunc);
-        out << epoch << "\n";
-        out.flush();
-        if (!out) throw std::runtime_error("cannot write boot epoch");
-    }
-    fs::rename(tmp, file);
+    durable_write_file(file, std::to_string(epoch) + "\n");   // throws if the write or the fsync fails
     return epoch;
 }
 
@@ -633,6 +630,16 @@ int self_test() {
         fs::remove_all(dir);
     } catch (...) {}
     check(persisted == 1, "boot_epoch persists and increments across restarts");
+    bool corrupt_refused = false;
+    try {
+        const std::string dir = (fs::temp_directory_path() / "ecogrid_epoch_corrupt").string();
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        { std::ofstream(fs::path(dir) / "boot_epoch.dat") << "garbage\n"; }
+        try { next_boot_epoch(dir); } catch (const std::runtime_error&) { corrupt_refused = true; }
+        fs::remove_all(dir);
+    } catch (...) {}
+    check(corrupt_refused, "corrupt boot_epoch.dat -> refuse to start (fail-closed, no epoch reset to 1)");
 
     // v2.1 durable downlink anti-replay (key_id 2): replays must stay rejected across an RTU reboot
     try {
