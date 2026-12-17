@@ -154,6 +154,7 @@ class Lab:
     def build(self, addresses: list[str]):
         self.teardown()
         sh("ip", "netns", "add", ROUTER)
+        self.no_dad(ROUTER)
         sh("ip", "link", "set", "lo", "up", ns=ROUTER)
         sh("sysctl", "-qw", "net.ipv4.ip_forward=1", ns=ROUTER)
         sh("sysctl", "-qw", "net.ipv6.conf.all.forwarding=1", ns=ROUTER)
@@ -164,6 +165,7 @@ class Lab:
                 raise SystemExit(f"{addr} is in no zone")
             ns, rif = f"{PREFIX}{i}", f"z{i}"
             sh("ip", "netns", "add", ns)
+            self.no_dad(ns)
             sh("ip", "link", "add", rif, "netns", ROUTER, "type", "veth", "peer", "name", "eth0", "netns", ns)
             for n, dev in ((ns, "eth0"), (ns, "lo"), (ROUTER, rif)):
                 sh("ip", "link", "set", dev, "up", ns=n)
@@ -182,11 +184,28 @@ class Lab:
                 sh("ip", "-6", "route", "add", "default", "via", gw, "dev", "eth0", ns=ns)
             self.hosts[addr] = ns
             self.zone_ifaces[zone].append(rif)
+        self.wait_ipv6_ready()
         ruleset = compile_nft(self.cfg, self.zone_ifaces)
         p = subprocess.run(["ip", "netns", "exec", ROUTER, "nft", "-f", "-"], input=ruleset, text=True, capture_output=True)
         if p.returncode != 0:
             raise SystemExit("nft rejected the compiled ruleset:\n" + p.stderr + "\n" + ruleset)
         return ruleset
+
+    @staticmethod
+    def no_dad(ns: str) -> None:
+        # Neighbour discovery needs a usable fe80:: address on every veth; with DAD on, the links created last are
+        # still "tentative" when the first IPv6 flow runs and its first packet is lost (seen in CI on T02).
+        for key in ("all", "default"):
+            sh("sysctl", "-qw", f"net.ipv6.conf.{key}.accept_dad=0", ns=ns, check=False)
+
+    def wait_ipv6_ready(self, timeout: float = 5.0) -> None:
+        names = [ROUTER] + list(self.hosts.values())
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not any(sh("ip", "-6", "addr", "show", "tentative", ns=n, capture=True, check=False).strip() for n in names):
+                return
+            time.sleep(0.1)
+        raise SystemExit("IPv6 addresses still tentative after %.0f s" % timeout)
 
     def ns_of(self, addr: str) -> str:
         return ROUTER if ipaddress.ip_address(addr) in self.cfg.self_addrs else self.hosts[addr]
