@@ -9,7 +9,10 @@ name: pages
 on:
   push:
     branches: [main]
-    paths: ["6_noc-web/**", ".github/workflows/pages.yml"]
+    paths:
+      - "6_noc-web/**"
+      - ".github/workflows/pages.yml"
+      - "README.md"
   workflow_dispatch:
 
 permissions:
@@ -26,6 +29,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Configure Pages
+        id: pages
+        uses: actions/configure-pages@v5
       - uses: actions/setup-node@v4
         with: { node-version: "20" }
       - run: npm install -g typescript@6.0.3 && npm install --no-save --prefix . axe-core@4
